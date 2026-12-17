@@ -201,6 +201,13 @@ pub struct KnotVariableInfo {
     /// with `[*]` notation. `None` for non-array root variables or arrays with
     /// unknown element shape.
     pub element_shape: Option<Box<KnotVariableProperty>>,
+    /// R2-4 (round 2): whether any access in this variable's whole subtree
+    /// (itself plus known properties) is a read — the "which subtrees read
+    /// this variable" signal for the Variable Tracking view. Computed during
+    /// the format plugin's tree build; serialized here since 2.1.0.
+    pub has_read_descendant: bool,
+    /// R2-4 (round 2): the write-side mirror of `has_read_descendant`.
+    pub has_write_descendant: bool,
 }
 
 /// A known property of a state variable, reflecting the tree structure
@@ -1012,6 +1019,40 @@ pub struct KnotCreatePassageResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// The 0-based line of the new passage's header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Error message when `success` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// knot/movePassage — passage lifecycle from the graph (Tier B)
+// ---------------------------------------------------------------------------
+
+/// Request: `knot/movePassage` — relocate one passage's whole block
+/// (header + body, metadata verbatim) from its current file to another
+/// existing twee file, created from the Story Map (context menu
+/// "Move to file…"). Multi-select moves arrive as one request per passage.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotMovePassageParams {
+    /// The URI of the workspace root.
+    pub workspace_uri: String,
+    /// The passage to move (resolved to its current file server-side).
+    pub passage_name: String,
+    /// Target file URI (an existing .twee/.tw file).
+    pub target_file: String,
+}
+
+/// Response: `knot/movePassage`
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotMovePassageResponse {
+    /// Whether the passage was moved successfully.
+    pub success: bool,
+    /// The target file URI (set on success).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The 0-based line of the passage header in the target file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     /// Error message when `success` is false.

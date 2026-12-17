@@ -8,11 +8,13 @@ import {
   KnotGraphNode,
   WorkspaceFileInfo,
   EdgeKind,
+  NodeCategory,
 } from './types';
 import StoryMap from './components/StoryMap';
 import Legend from './components/Legend';
 import Inspector, { InspectorSelectedNode, InspectorFocusSignal } from './components/Inspector';
 import CreatePassageModal, { CreatePassageRequest } from './components/CreatePassageModal';
+import MovePassageModal, { MovePassageEntry } from './components/MovePassageModal';
 import FindPalette from './components/FindPalette';
 import FileNavigator from './components/FileNavigator';
 
@@ -236,6 +238,9 @@ export default function App() {
   // ── Create-passage modal state ──────────────────────────────────────
   const [createRequest, setCreateRequest] = useState<CreatePassageRequest | null>(null);
 
+  // ── Move-passage modal state ─────────────────────────────────────────
+  const [moveRequest, setMoveRequest] = useState<MovePassageEntry[] | null>(null);
+
   // ── Group-create modal state ────────────────────────────────────────
   const [groupModal, setGroupModal] = useState<{ members: string[]; prefill?: string } | null>(null);
 
@@ -309,6 +314,23 @@ export default function App() {
         next.delete(kind);
       } else {
         next.add(kind);
+      }
+      return next;
+    });
+  }, []);
+
+  // Node-category visibility (Legend's "Passages" chips) — mirrors the
+  // edge-kind toggles: hide whole categories (metadata / special /
+  // unreachable / ghost) to declutter big stories.
+  const [hiddenNodeKinds, setHiddenNodeKinds] = useState<Set<NodeCategory>>(new Set());
+
+  const handleToggleNodeKind = useCallback((cat: NodeCategory) => {
+    setHiddenNodeKinds(prev => {
+      const next = new Set(prev);
+      if (next.has(cat)) {
+        next.delete(cat);
+      } else {
+        next.add(cat);
       }
       return next;
     });
@@ -495,6 +517,23 @@ export default function App() {
     setFocusRequested(Date.now());
   }, []);
 
+  // ── Move-passage actions ─────────────────────────────────────────────
+
+  const handleMovePassages = useCallback((passages: MovePassageEntry[]) => {
+    if (passages.length === 0) return;
+    setMoveRequest(passages);
+  }, []);
+
+  const handleMoveConfirm = useCallback((targetFile: string) => {
+    if (!moveRequest) return;
+    vscode.postMessage({
+      command: 'movePassage',
+      passage_names: moveRequest.map(p => p.name),
+      target_file: targetFile,
+    });
+    setMoveRequest(null);
+  }, [moveRequest]);
+
   // ── Create-passage actions ──────────────────────────────────────────
 
   // Live viewport mirror (updated on every pan/zoom by StoryMap; stored
@@ -570,6 +609,7 @@ export default function App() {
             snapEnabled={snapEnabled}
             onToggleSnap={() => setSnapEnabled(v => !v)}
             hiddenEdgeKinds={hiddenEdgeKinds}
+            hiddenNodeKinds={hiddenNodeKinds}
             onFindPassages={() => setFindOpen(true)}
             onNewPassageAtViewCenter={handleCreatePassageAtViewCenter}
             onSelectionChange={setSelectedNodes}
@@ -577,6 +617,7 @@ export default function App() {
             onCreatePassageAt={handleCreatePassageAt}
             onSetStart={handleSetStart}
             onActionSignal={handleActionSignal}
+            onMovePassages={handleMovePassages}
             onRequestRefresh={handleRefresh}
             onRequestSaveLayout={handleSavePositions}
             onViewportKnown={handleViewportKnown}
@@ -619,6 +660,8 @@ export default function App() {
             visible={showLegend}
             hiddenEdgeKinds={hiddenEdgeKinds}
             onToggleEdgeKind={handleToggleEdgeKind}
+            hiddenNodeKinds={hiddenNodeKinds}
+            onToggleNodeKind={handleToggleNodeKind}
           />
           {hintVisible && (
             <div className="hint-toast">
@@ -646,6 +689,14 @@ export default function App() {
             existingGroups={allGroups}
             onCancel={() => setGroupModal(null)}
             onSubmit={handleGroupSubmit}
+          />
+        )}
+        {moveRequest && (
+          <MovePassageModal
+            passages={moveRequest}
+            tweeFiles={tweeFiles.filter(f => f.kind === 'twee')}
+            onCancel={() => setMoveRequest(null)}
+            onMove={handleMoveConfirm}
           />
         )}
       </div>

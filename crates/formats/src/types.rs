@@ -755,6 +755,14 @@ pub struct VariableTreeNode {
     /// structure. `None` for non-array root variables or arrays with unknown
     /// element shape.
     pub element_shape: Option<Box<VariablePropertyNode>>,
+    /// R2-4 (round 2): whether ANY access in this variable's subtree (the
+    /// variable itself plus its known property children) is a read — the
+    /// variableFlow view's "which subtrees read this variable" signal,
+    /// computed during the tree build and serialized with the payload so
+    /// a highlighting feature consumes it without a second pass.
+    pub has_read_descendant: bool,
+    /// R2-4 (round 2): the write-side mirror of `has_read_descendant`.
+    pub has_write_descendant: bool,
 }
 
 /// A property node in the variable tree, reflecting the hierarchical structure

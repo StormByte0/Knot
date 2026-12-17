@@ -74,6 +74,18 @@ export const ALL_EDGE_KINDS: EdgeKind[] = [
   'broken',
 ];
 
+/** Node categories the Story Map can hide via the Legend's "Passages"
+ *  chips — the structural noise categories (metadata, special, unreachable,
+ *  ghost). Plain passages and the start node are always shown. */
+export type NodeCategory = 'special' | 'metadata' | 'unreachable' | 'ghost';
+
+export const ALL_NODE_CATEGORIES: NodeCategory[] = [
+  'special',
+  'metadata',
+  'unreachable',
+  'ghost',
+];
+
 // ---------------------------------------------------------------------------
 // Game loop types (stashed — see KnotGraphResponse.game_loops)
 // ---------------------------------------------------------------------------
@@ -180,6 +192,13 @@ export type WebviewOutboundMessage =
   | { command: 'deletePassage'; passage_name: string; strip_links?: boolean }
   | { command: 'renamePassage'; name: string; new_name: string }
   | { command: 'setStartPassage'; passage_name: string }
+  | {
+      /** Move one or more passage blocks to another existing twee file
+       *  (name, links, tags, and canvas position stay untouched). */
+      command: 'movePassage';
+      passage_names: string[];
+      target_file: string;
+    }
   | { command: 'log'; level: 'error' | 'warn' | 'info'; message: string };
 
 /** Messages sent FROM the extension TO the webview. */

@@ -95,3 +95,7 @@ CHANGELOG.md
 # Demo GIFs — served from jsdelivr CDN, never bundled
 # ─────────────────────────────────────────────────────────────────────
 media/demos/**
+# Tests: source is dev-only (vitest), compiled tests must not ship
+out/__tests__/**
+src/__tests__/**
+webview/src/__tests__/**

@@ -2174,6 +2174,12 @@ impl VariableTree {
             properties,
             kind,
             element_shape: None,
+            // R2-4 (round 2): the subtree propagation flags the tree build
+            // already maintains on every node (has_read_descendant /
+            // has_write_descendant) — previously computed but consumed by
+            // nothing; now serialized with the variableFlow payload.
+            has_read_descendant: var_node.meta.has_read_descendant,
+            has_write_descendant: var_node.meta.has_write_descendant,
         }
     }
 

@@ -1,4 +1,4 @@
-import type { EdgeKind } from '../types';
+import type { EdgeKind, NodeCategory } from '../types';
 
 // Palette shared with StoryMap.tsx (kept in sync by convention).
 const C = {
@@ -21,6 +21,75 @@ interface LegendProps {
   /** Edge kinds currently hidden via the chips. */
   hiddenEdgeKinds: Set<EdgeKind>;
   onToggleEdgeKind: (kind: EdgeKind) => void;
+  /** Node categories currently hidden via the "Passages" chips. */
+  hiddenNodeKinds: ReadonlySet<NodeCategory>;
+  onToggleNodeKind: (cat: NodeCategory) => void;
+}
+
+// Node categories the Passages section offers as visibility chips —
+// the structural noise a big story accumulates. Toggle behavior mirrors
+// the edge-kind entries: click to hide/show, "off" marks the hidden state.
+const NODE_CATEGORY_ENTRIES: Array<{
+  cat: NodeCategory;
+  label: string;
+  title: string;
+  color: string;
+  cardClass?: string;
+}> = [
+  {
+    cat: 'metadata',
+    label: 'Metadata',
+    title: 'Metadata passages (StoryData, StoryInterface, StoryCaption…)',
+    color: C.metadata,
+  },
+  {
+    cat: 'special',
+    label: 'Special',
+    title: 'Special passages (startup, header, footer, script…)',
+    color: C.special,
+  },
+  {
+    cat: 'unreachable',
+    label: 'Unreachable',
+    title: 'Passages no link path reaches from the start',
+    color: C.unreachable,
+    cardClass: 'legend-card--dashed',
+  },
+  {
+    cat: 'ghost',
+    label: 'Ghost (missing)',
+    title: 'Broken-link placeholder nodes — click a real ghost node to create the passage',
+    color: C.ghost,
+    cardClass: 'legend-card--ghost',
+  },
+];
+
+/** One toggleable Passages-section chip. */
+function NodeCategoryChip({
+  entry,
+  hidden,
+  onToggle,
+}: {
+  entry: { cat: NodeCategory; label: string; title: string; color: string; cardClass?: string };
+  hidden: boolean;
+  onToggle: (cat: NodeCategory) => void;
+}) {
+  return (
+    <button
+      className={`legend-item legend-item--toggle${hidden ? ' legend-item--off' : ''}`}
+      title={hidden ? `Show ${entry.label} passages` : `Hide ${entry.label} passages`}
+      onClick={() => onToggle(entry.cat)}
+    >
+      <span
+        className={`legend-card${entry.cardClass ? ` ${entry.cardClass}` : ''}`}
+        style={{ '--c': entry.color } as React.CSSProperties}
+      />
+      {entry.label}
+      <span className="legend-item__state" aria-hidden="true">
+        {hidden ? 'off' : ''}
+      </span>
+    </button>
+  );
 }
 
 const EDGE_ENTRIES: Array<{ kind: EdgeKind; label: string; color: string; style?: string }> = [
@@ -32,7 +101,13 @@ const EDGE_ENTRIES: Array<{ kind: EdgeKind; label: string; color: string; style?
   { kind: 'broken', label: 'Broken link', color: C.edgeBroken, style: 'dashed' },
 ];
 
-export default function Legend({ visible = true, hiddenEdgeKinds, onToggleEdgeKind }: LegendProps) {
+export default function Legend({
+  visible = true,
+  hiddenEdgeKinds,
+  onToggleEdgeKind,
+  hiddenNodeKinds,
+  onToggleNodeKind,
+}: LegendProps) {
   // Hidden entirely when the context-menu toggle is off (the internal
   // collapse chip is the lightweight fold).
   if (!visible) return null;
@@ -40,7 +115,7 @@ export default function Legend({ visible = true, hiddenEdgeKinds, onToggleEdgeKi
   return (
     <div id="legend">
       {/* ── Passage nodes ─────────────────────────────────────────────── */}
-      <div className="legend-section">Passages</div>
+      <div className="legend-section">Passages — click to toggle</div>
       <div className="legend-item">
         <span className="legend-card" style={{ '--c': C.normal } as React.CSSProperties} />
         Passage
@@ -61,29 +136,14 @@ export default function Legend({ visible = true, hiddenEdgeKinds, onToggleEdgeKi
         />
         Manual link
       </div>
-      <div className="legend-item">
-        <span className="legend-card" style={{ '--c': C.special } as React.CSSProperties} />
-        Special
-      </div>
-      <div className="legend-item">
-        <span className="legend-card" style={{ '--c': C.metadata } as React.CSSProperties} />
-        Metadata
-      </div>
-      <div className="legend-item">
-        <span
-          className="legend-card legend-card--dashed"
-          style={{ '--c': C.unreachable } as React.CSSProperties}
+      {NODE_CATEGORY_ENTRIES.map(entry => (
+        <NodeCategoryChip
+          key={entry.cat}
+          entry={entry}
+          hidden={hiddenNodeKinds.has(entry.cat)}
+          onToggle={onToggleNodeKind}
         />
-        Unreachable
-      </div>
-      <div className="legend-item">
-        <span
-          className="legend-card legend-card--ghost"
-          style={{ '--c': C.ghost } as React.CSSProperties}
-          title="A link points at a passage that doesn't exist — click the ghost to create it"
-        />
-        Ghost (missing)
-      </div>
+      ))}
       <div className="legend-item">
         <span className="legend-badge legend-badge--warn" title="Dead-end indicator (header badge)" />
         Dead end

@@ -33,6 +33,8 @@ import {
     KnotBulkUpdateMetadataResponse,
     KnotCreatePassageParams,
     KnotCreatePassageResponse,
+    KnotMovePassageParams,
+    KnotMovePassageResponse,
     KnotDeletePassageParams,
     KnotDeletePassageResponse,
     KnotRenamePassageParams,
@@ -86,6 +88,20 @@ export class StoryMapPanelManager {
     private _extensionUri: vscode.Uri;
     private _context: vscode.ExtensionContext;
     private _graphData: KnotGraphResponse | null = null;
+    /** Monotonic refresh sequence: a response is only applied if it is
+     * still the newest issued request. A stale `knot/graph` response can
+     * arrive after a newer one (overlapping refreshes from the file
+     * watcher, editor switches, and post-edit timers all fire the same
+     * request); applying it last would overwrite fresh data with a
+     * mid-rebuild snapshot — the "graph disappears after an operation
+     * outside the map" symptom. */
+    private _refreshSeq = 0;
+    /** Retry handle for the empty-graph guard (cleared on dispose). */
+    private _emptyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Consecutive empty-response retries (empty-graph guard). */
+    private _emptyRetryCount = 0;
+    /** Node count of the last PUSHED graph (basis for the empty guard). */
+    private _lastPublishedNodeCount = 0;
 
     constructor(extensionUri: vscode.Uri, context: vscode.ExtensionContext) {
         this._extensionUri = extensionUri;
@@ -98,7 +114,13 @@ export class StoryMapPanelManager {
             this._panel.dispose();
             this._panel = null;
         }
+        if (this._emptyRetryTimer) {
+            clearTimeout(this._emptyRetryTimer);
+            this._emptyRetryTimer = null;
+        }
         this._graphData = null;
+        this._lastPublishedNodeCount = 0;
+        this._emptyRetryCount = 0;
     }
 
     /** Set the language client reference so we can send LSP requests. */
@@ -164,11 +186,33 @@ export class StoryMapPanelManager {
         }
     }
 
-    /** Fetch graph data from the language server and push to the webview. */
+    /** Fetch graph data from the language server and push to the webview.
+     *
+     * Two robustness guards against the "graph disappears after an
+     * operation outside the map" race:
+     *
+     * 1. **Stale-response guard.** Refreshes overlap constantly (file
+     *    watcher, editor focus changes, post-edit timers, panel
+     *    visibility). The server serializes requests, but the ORDER of
+     *    responses can interleave with a workspace rebuild: a request
+     *    issued BEFORE a rename/delete batch can be answered from the
+     *    mid-batch state and arrive AFTER the response of a request
+     *    issued later. Applying responses in arrival order would let a
+     *    stale partial snapshot overwrite fresh data. The monotonic
+     *    `_refreshSeq` drops any response that is no longer the newest
+     *    issued request.
+     * 2. **Empty-response guard.** A `knot/graph` answered while the
+     *    server is mid-reindex or mid-watcher-batch legitimately returns
+     *    zero nodes. Replacing a populated map with that would blank the
+     *    canvas until the next unrelated refresh. Instead we retry a few
+     *    times; only a persistent empty response (the workspace really is
+     *    empty) is pushed. */
     public async refreshGraph() {
         if (!this._client || !this._client.isRunning() || !this._panel) {
             return;
         }
+
+        const seq = ++this._refreshSeq;
 
         try {
             const workspaceFolders = vscode.workspace.workspaceFolders;
@@ -179,6 +223,11 @@ export class StoryMapPanelManager {
             const result = await this._client.sendRequest<KnotGraphResponse>('knot/graph', {
                 workspace_uri: workspaceFolders[0].uri.toString(),
             });
+
+            // Stale response — a newer refresh superseded this one.
+            if (seq !== this._refreshSeq) {
+                return;
+            }
 
             // Game-loop (SCC) visualization is stashed pending algorithm
             // hardening: the flow-analysis results aren't yet solid enough
@@ -192,6 +241,32 @@ export class StoryMapPanelManager {
                 ? result
                 : { ...result, game_loops: [] };
 
+            // Empty-response guard: never blank a populated map on the
+            // first empty answer — the server may be mid-reindex or
+            // mid-watcher-batch. Retry shortly; if it stays empty after
+            // a few attempts it is real (empty project / files deleted)
+            // and is pushed.
+            const nodeCount = this._graphData?.nodes?.length ?? 0;
+            const hadNodes = (this._lastPublishedNodeCount ?? 0) > 0;
+            if (nodeCount === 0 && hadNodes && (this._emptyRetryCount ?? 0) < 3) {
+                this._emptyRetryCount = (this._emptyRetryCount ?? 0) + 1;
+                if (this._emptyRetryTimer) {
+                    clearTimeout(this._emptyRetryTimer);
+                }
+                this._emptyRetryTimer = setTimeout(() => {
+                    this._emptyRetryTimer = null;
+                    this.refreshGraph();
+                }, 600);
+                getStoryMapChannel().appendLine(
+                    `⚠ [${new Date().toLocaleTimeString()}] knot/graph returned 0 nodes with a populated map — retry ${this._emptyRetryCount}/3 (server mid-rebuild?)`,
+                );
+                return;
+            }
+
+            // A good (or persistently-empty) response resets the retries
+            // and publishes.
+            this._emptyRetryCount = 0;
+            this._lastPublishedNodeCount = nodeCount;
             this._postGraphData();
             this._pushWorkspaceFiles();
         } catch (e) {
@@ -489,6 +564,59 @@ export class StoryMapPanelManager {
                     }
                     break;
                 }
+                case 'movePassage': {
+                    // GUI passage move (Tier B): relocate passage blocks to
+                    // another existing twee file. Multi-select moves fan out
+                    // into sequential per-passage requests (the server holds
+                    // the write lock, so they serialize), then ONE refresh.
+                    const { passage_names, target_file } = message;
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri) {
+                        break;
+                    }
+                    if (!Array.isArray(passage_names) || passage_names.length === 0) break;
+                    if (typeof target_file !== 'string' || !target_file) break;
+
+                    const targetName = vscode.Uri.parse(target_file).path.split('/').pop() || target_file;
+                    let moved = 0;
+                    let skipped = 0;
+                    const errors: string[] = [];
+                    for (const name of passage_names) {
+                        const params: KnotMovePassageParams = {
+                            workspace_uri: workspaceUri,
+                            passage_name: name,
+                            target_file,
+                        };
+                        try {
+                            const result = await this._client.sendRequest<KnotMovePassageResponse>(
+                                'knot/movePassage', params,
+                            );
+                            if (result.success) {
+                                moved++;
+                            } else if (result.error && /already lives/i.test(result.error)) {
+                                skipped++;
+                            } else if (result.error) {
+                                errors.push(result.error);
+                            }
+                        } catch (e) {
+                            console.error('[Knot] Failed to move passage:', e);
+                            errors.push(`Request failed for '${name}'`);
+                        }
+                    }
+
+                    const parts: string[] = [`Moved ${moved} passage${moved === 1 ? '' : 's'} to ${targetName}`];
+                    if (skipped > 0) {
+                        parts.push(`${skipped} already there`);
+                    }
+                    if (errors.length > 0) {
+                        vscode.window.showWarningMessage(
+                            `Knot: ${parts.join(' — ')}. ${errors.slice(0, 2).join('; ')}`);
+                    } else {
+                        vscode.window.setStatusBarMessage(`Knot: ${parts.join(' — ')}`, 4000);
+                    }
+                    this._refreshAfterEdit();
+                    break;
+                }
                 case 'bulkUpdateMetadata': {
                     // Atomic multi-passage metadata edit: group create /
                     // rename / dissolve and multi-select tag/color/group/
@@ -640,6 +768,8 @@ export class StoryMapPanelManager {
         panel.onDidDispose(() => {
             this._panel = null;
             this._graphData = null;
+            this._lastPublishedNodeCount = 0;
+            this._emptyRetryCount = 0;
         });
 
         // When the panel becomes visible again, refresh

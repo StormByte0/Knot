@@ -69,33 +69,39 @@ export function registerNotifications(
     client.onNotification(
         { method: 'knot/indexProgress' },
         (params: KnotIndexProgress) => {
-            if (deps.statusBarItem) {
-                if (params.parsed_files < params.total_files) {
-                    deps.statusBarItem.text = `$(sync~spin) Knot: Indexing ${params.parsed_files}/${params.total_files}`;
-                    deps.statusBarItem.show();
-                } else {
-                    // Indexing complete — hide the indexing status bar item.
-                    // The permanent status bar items (Story Map, Build, Settings)
-                    // created by statusBarItems.ts are already visible.
+            if (deps.statusBarItem && params.parsed_files < params.total_files) {
+                deps.statusBarItem.text = `$(sync~spin) Knot: Indexing ${params.parsed_files}/${params.total_files}`;
+                deps.statusBarItem.show();
+            } else {
+                // Indexing complete — hide the indexing status bar item.
+                // The permanent status bar items (Story Map, Build, Settings)
+                // created by statusBarItems.ts are already visible.
+                if (deps.statusBarItem) {
                     deps.statusBarItem.hide();
-                    deps.storyMapPanel?.refreshGraph();
-                    deps.variableFlowProvider?.refresh();
-                    deps.profileViewProvider?.refresh();
-
-                    // Fetch profile data (used for language status item enrichment)
-                    (async () => {
-                        try {
-                            const wsFolders = vscode.workspace.workspaceFolders;
-                            if (wsFolders && wsFolders.length > 0) {
-                                await client.sendRequest<KnotProfileResponse>('knot/profile', {
-                                    workspace_uri: wsFolders[0].uri.toString(),
-                                });
-                            }
-                        } catch {
-                            // Profile fetch is best-effort
-                        }
-                    })();
                 }
+                // Completion refresh lives OUTSIDE the statusBarItem
+                // guard: the views must re-pull once the canonical graph
+                // exists, even in configurations without a status bar
+                // item. Without this, a Story Map opened during startup
+                // indexing keeps whatever partial data it got (or stays
+                // blank) until the next unrelated refresh.
+                deps.storyMapPanel?.refreshGraph();
+                deps.variableFlowProvider?.refresh();
+                deps.profileViewProvider?.refresh();
+
+                // Fetch profile data (used for language status item enrichment)
+                (async () => {
+                    try {
+                        const wsFolders = vscode.workspace.workspaceFolders;
+                        if (wsFolders && wsFolders.length > 0) {
+                            await client.sendRequest<KnotProfileResponse>('knot/profile', {
+                                workspace_uri: wsFolders[0].uri.toString(),
+                            });
+                        }
+                    } catch {
+                        // Profile fetch is best-effort
+                    }
+                })();
             }
         }
     );

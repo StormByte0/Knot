@@ -232,8 +232,16 @@ pub(crate) async fn did_change(state: &ServerState, params: DidChangeTextDocumen
 
     tracing::debug!("did_change: {} (v{})", uri, version);
 
+    // Wave-0 instrumentation: measure how long the keystroke's synchronous
+    // phase waits for the write lock — the p99-coupling signal for R2-1
+    // decisions (if the single-flight worker's read-held analysis ever
+    // structures against typing, this histogram shows it first).
+    let lock_wait_start = std::time::Instant::now();
     let mut inner = state.inner.write().await;
-
+    state
+        .perf
+        .phase1_lock_wait
+        .record_us(lock_wait_start.elapsed().as_micros() as u64);
     // ── Phase 1: synchronous core — classify, dispatch, cache, graph surgery.
     // Extracted into `did_change_phase1` so tests can call it directly without
     // a `tower_lsp::Client` or async runtime.
@@ -905,7 +913,10 @@ pub fn did_change_phase2(
     uri: &url::Url,
 ) -> Vec<(url::Url, Option<i32>, Vec<lsp_types::Diagnostic>)> {
     let diagnostics = helpers::analyze_with_format_vars(&inner.workspace, &inner.format_registry);
-    tracing::trace!(
+    // R2-5: one event, debug level, all counts from O(1)-ish accessors —
+    // the pre-round-2 code paid a trace! block AND a debug! block (with a
+    // full documents() iteration to recompute counts) per keystroke cycle.
+    tracing::debug!(
         file = %uri,
         diagnostic_count = diagnostics.len(),
         workspace_total_passages = inner.workspace.passage_count(),
@@ -914,18 +925,6 @@ pub fn did_change_phase2(
         graph_edges = inner.workspace.graph.edge_count(),
         "did_change: analysis complete"
     );
-
-    // Log passage count summary (not full list — that was too noisy and
-    // produced huge debug output on every keystroke)
-    {
-        let total_passages: usize = inner.workspace.documents().map(|d| d.passages.len()).sum();
-        let total_docs = inner.workspace.document_count();
-        tracing::debug!(
-            total_documents = total_docs,
-            total_passages,
-            "did_change: workspace summary"
-        );
-    }
 
     // Task 3: build LSP diagnostics under the read lock (sync), so the
     // async send can be lock-free. Fix 2: stamp each URI with its
@@ -990,6 +989,11 @@ pub struct WorkerTunables {
     /// 500 ms in production (at most ~2 analyses/sec while typing
     /// continuously; the final state always publishes on pause).
     pub max_lag: std::time::Duration,
+    /// R2-1C: publish only URIs whose (version, diagnostics) changed
+    /// since the last published cycle. On by default in production; the
+    /// ordering tests can disable it when they assert raw delivery
+    /// counts rather than visible deltas.
+    pub dedup_publishes: bool,
 }
 
 impl Default for WorkerTunables {
@@ -997,6 +1001,7 @@ impl Default for WorkerTunables {
         Self {
             quiet_slice: std::time::Duration::from_millis(50),
             max_lag: std::time::Duration::from_millis(500),
+            dedup_publishes: true,
         }
     }
 }
@@ -1018,7 +1023,9 @@ impl Default for WorkerTunables {
 ///    while the cycle was pending must not have its diagnostics
 ///    resurrected by a stale cycle), and
 /// 5. publishes the versioned batch through `sink` lock-free, so client
-///    awaits never block the next keystroke's Phase 1.
+///    awaits never block the next keystroke's Phase 1 — and, when
+///    `dedup_publishes` is on, only the URIs whose (version, diagnostics)
+///    actually changed since the last cycle (R2-1C).
 ///
 /// `watch` is latest-wins by construction: only the newest (URI, stamp)
 /// pair can be observed, which makes stale-overwrite races structurally
@@ -1037,6 +1044,13 @@ pub(crate) async fn run_diagnostics_worker<S, F>(
     S: DiagnosticsSink,
     F: Fn(&crate::state::ServerStateInner, &url::Url) -> VersionedDiagnostics + Send + 'static,
 {
+    // R2-1C (delta publish): the last PUBLISHED (version, diagnostics)
+    // per URI. Kept locally to the worker — no state surface, no lock;
+    // closed documents simply leave a stale entry that a reopen's fresh
+    // version will supersede.
+    let mut last_published: std::collections::HashMap<url::Url, (Option<i32>, Vec<lsp_types::Diagnostic>)> =
+        std::collections::HashMap::new();
+
     loop {
         // Wake on the first ping after an idle period. The sender lives as
         // long as `ServerState`; an error means the server shut down.
@@ -1099,7 +1113,33 @@ pub(crate) async fn run_diagnostics_worker<S, F>(
 
         // Publish lock-free — the client awaits do not touch the state, so
         // the next keystroke's Phase 1 is never blocked by the network.
-        sink.publish(prebuilt).await;
+        //
+        // R2-1C (delta publish): compare each URI's (version, diagnostics)
+        // against the last PUBLISHED cycle and send only the changed ones.
+        // A typing burst re-analyzes the whole workspace every cycle, but
+        // only the edited document's diagnostics actually differ (its
+        // version bumps even when its diagnostics are identical) — every
+        // other open document was being re-published verbatim each cycle,
+        // which is pure client-side diff churn. Version-stamped equality
+        // keeps the LSP contract intact: a changed version always
+        // republishes, even with identical content.
+        if tunables.dedup_publishes {
+            let mut to_publish = Vec::with_capacity(prebuilt.len());
+            for (uri, version, diags) in prebuilt {
+                let changed = last_published
+                    .get(&uri)
+                    .is_none_or(|(lv, ld)| lv != &version || ld != &diags);
+                if changed {
+                    last_published.insert(uri.clone(), (version.clone(), diags.clone()));
+                    to_publish.push((uri, version, diags));
+                }
+            }
+            if !to_publish.is_empty() {
+                sink.publish(to_publish).await;
+            }
+        } else {
+            sink.publish(prebuilt).await;
+        }
     }
 }
 
@@ -3185,7 +3225,78 @@ mod tests {
         WorkerTunables {
             quiet_slice: std::time::Duration::from_millis(5),
             max_lag: std::time::Duration::from_millis(25),
+            // The §6.4 suite pins RAW delivery behavior (batch counts,
+            // version ordering, close semantics) — keep the historical
+            // always-publish behavior so those assertions measure the
+            // coalescing machinery, not the R2-1C delta filter. The
+            // dedup path has its own test below.
+            dedup_publishes: false,
         }
+    }
+
+    /// R2-1C — delta publishing: a cycle whose (version, diagnostics) are
+    /// identical to the last published cycle for a URI does NOT re-publish
+    /// that URI; a changed version or changed content re-publishes it.
+    #[tokio::test]
+    async fn worker_dedups_unchanged_publishes() {
+        let (shared, doc_uri, tx) =
+            shared_state(":: Alpha\nalpha body\n\n:: Beta\nbeta body\n");
+
+        // A closure counter so we can vary the payload across cycles. The
+        // published URI must be the fixture's real document — the worker
+        // drops entries for URIs not in `open_documents`.
+        let pub_uri = doc_uri.clone();
+        let cycle = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let analyze = move |_inner: &crate::state::ServerStateInner, _uri: &url::Url| {
+            let v = cycle.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i32;
+            vec![(pub_uri.clone(), Some(v), Vec::new())]
+        };
+
+        let rx = tx.subscribe();
+        let sink = RecordingSink::default();
+        let worker = tokio::spawn(run_diagnostics_worker(
+            sink.clone(),
+            shared.clone(),
+            rx,
+            WorkerTunables {
+                quiet_slice: std::time::Duration::from_millis(5),
+                max_lag: std::time::Duration::from_millis(25),
+                dedup_publishes: true,
+            },
+            analyze,
+        ));
+
+        // Cycle 1 (version 0) — first publish for this URI: must land.
+        ping(&tx, &doc_uri);
+        assert!(wait_for_batches(&sink, 1).await, "first cycle must publish");
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        // Cycle 2 (version 1) — diagnostics identical but version bumped:
+        // MUST republish (LSP clients order by version).
+        ping(&tx, &doc_uri);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let batches = sink.batches();
+        assert!(
+            batches.len() >= 2,
+            "a bumped version must republish even with identical diagnostics (got {})",
+            batches.len()
+        );
+
+        // Cycle 3 — reset the counter so analyze returns the SAME
+        // (Some(1), []) pair cycle 2 published: must NOT republish.
+        cycle.store(1, std::sync::atomic::Ordering::SeqCst);
+        ping(&tx, &doc_uri);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        worker.abort();
+
+        let batches = sink.batches();
+        assert_eq!(
+            batches.len(),
+            2,
+            "an identical (version, diagnostics) pair must not re-publish (got {})",
+            batches.len()
+        );
     }
 
     /// Shared-state fixture: wraps build_state's inner in the Arc<RwLock>

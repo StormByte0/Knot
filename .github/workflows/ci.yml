@@ -74,6 +74,9 @@ jobs:
       - name: Compile (extension TS)
         run: npm run compile
         working-directory: extensions/vscode
+      - name: Test (vitest, pure logic — R2-7A)
+        run: npm test
+        working-directory: extensions/vscode
       - name: Install (webview)
         run: npm ci
         working-directory: extensions/vscode/webview
@@ -118,3 +121,34 @@ jobs:
         run: cargo fmt --check
       - name: Clippy (floating stable)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # R2-8A (round 2): cargo-udeps — the complement to cargo-machete.
+  # machete scans Cargo.toml textually (fast, blocking in the supply-chain
+  # job above); udeps actually compiles with -Z unused-deps on nightly and
+  # catches what machete's heuristics miss. Weekly heads-up beside the
+  # canary. If it runs clean for a month, flip continue-on-error to false.
+  canary-udeps:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    continue-on-error: true # heads-up only, never a gate (yet)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-udeps
+        run: cargo install cargo-udeps --locked
+      - name: cargo udeps (unused dependencies, nightly)
+        run: cargo udeps --workspace --all-targets
+
+  # R2-8B (round 2): #[allow(dead_code)] drift gate — warning-first.
+  # New allows outside scripts/dead-code-allowlist.txt fail this job while
+  # it is advisory (continue-on-error). After a month of clean runs, flip
+  # to a real gate and require allowlist entries (each with a reason +
+  # review date) for every surviving allow.
+  dead-code-allow-gate:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    continue-on-error: true # warning-gate first month (R2-8B)
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check #[allow(dead_code)] drift vs allowlist
+        run: bash scripts/check_dead_code_allows.sh

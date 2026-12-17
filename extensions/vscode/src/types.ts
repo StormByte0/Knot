@@ -249,6 +249,13 @@ export interface KnotVariableInfo {
     /** For Array-kind root variables: the shape of each array element.
      *  Contains a virtual [*] node whose children describe element properties. */
     element_shape?: KnotVariableProperty;
+    /** R2-4 (round 2, since 2.1.0): any access in this variable's whole
+     *  subtree (itself plus known properties) is a read — the subtree
+     *  highlighting signal for the Variable Tracking view. */
+    has_read_descendant?: boolean;
+    /** R2-4 (round 2, since 2.1.0): the write-side mirror of
+     *  `has_read_descendant`. */
+    has_write_descendant?: boolean;
 }
 
 export interface KnotVariableProperty {
@@ -501,6 +508,22 @@ export interface KnotDeletePassageParams {
 export interface KnotDeletePassageResponse {
     success: boolean;
     links_stripped: number;
+    error?: string;
+}
+
+/** Request: knot/movePassage — relocate a passage block to another
+ *  existing twee file (metadata travels verbatim). */
+export interface KnotMovePassageParams {
+    workspace_uri: string;
+    passage_name: string;
+    /** Target file URI (an existing .twee/.tw file). */
+    target_file: string;
+}
+
+export interface KnotMovePassageResponse {
+    success: boolean;
+    file?: string;
+    line?: number;
     error?: string;
 }
 

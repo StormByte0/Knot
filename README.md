@@ -13,7 +13,7 @@ The bulk of Knot lives in the Rust language server, which talks to editors throu
 
 ## In action
 
-**Story Map** — your whole project as an interactive graph. Nodes are passages, edges are links; click any node to jump to it in the editor.
+**Story Map** — your whole project as an interactive graph *and* structure editor. Nodes are passages, edges are links; click any node to jump to it in the editor, or create, rename, delete, and move passages between files, bulk-edit metadata, hide noise categories via the legend, and focus on what's reachable from any passage — all without leaving the map.
 
 ![Story Map](extensions/vscode/media/demos/storymap.gif)
 
@@ -37,7 +37,7 @@ The bulk of Knot lives in the Rust language server, which talks to editors throu
 - **Passage diagnostics.** Real-time diagnostics cover broken links, unreachable passages, uninitialized variables, duplicate passage names, and dead ends — each configurable to `error`/`warning`/`info`/`hint`/`off`.
 - **Embedded CSS linting.** Parse errors on every stylesheet surface (`[stylesheet]` passages, `<style>` bodies, `<<style>>`/`<<css>>` blocks), an unknown-property lint backed by a 500+ property registry, and pseudo-class/pseudo-element typo detection — the mistakes that make browsers silently drop a whole rule.
 - **Embedded HTML validation.** Unclosed elements, duplicate attributes, missing attribute values, and unterminated tags are diagnosed inside passages and StoryInterface, with completions for `@attr` / `sc-eval:attr` evaluation directives.
-- **Story Map.** An interactive graph visualization of your project, built on [@xyflow/react](https://reactflow.dev/) with automatic layout via [dagre](https://github.com/dagrejs/dagre). Click any node to jump to it in the editor. Manual entry points (`"reachable": true` header metadata) keep dynamic, variable-aliased navigation from producing false "unreachable" warnings (unreleased — in the repository build, not yet in a Marketplace release).
+- **Story Map.** An interactive graph *editor* for your project, built on [@xyflow/react](https://reactflow.dev/) with automatic layout via [dagre](https://github.com/dagrejs/dagre). Click any node to jump to it in the editor; create, rename, delete, and move passages between files from the map (`knot/createPassage` / `renamePassage` / `deletePassage` / `movePassage`); bulk-edit tags/color/group/size on multi-selections; set the start passage; auto-arrange with dagre; and focus the view on what's reachable within N hops of any passage (a local graph for the player's journey). The legend toggles both edge kinds and node categories (metadata / special / unreachable / ghosts) to declutter large stories. Manual entry points (`"reachable": true` header metadata) keep dynamic, variable-aliased navigation from producing false "unreachable" warnings (new in 2.1.0).
 - **The Knot IDE sidebar.** A dedicated activity-bar panel with three views: Passage Diagnostics, Variable Tracking, and Project Info (workspace statistics).
 - **Incremental analysis.** Only affected passages are re-parsed after each keystroke, so large projects stay responsive.
 - **Integrated build pipeline.** One-click build and play via Tweego — auto-downloaded, with story formats cached per version. No manual compiler setup, no PATH fiddling.

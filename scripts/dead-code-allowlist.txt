@@ -1,0 +1,7 @@
+# Allowlist for #[allow(dead_code)] occurrences (R2-8B, round 2).
+# One repo-relative .rs path per line. Every entry added in review needs
+# a one-line reason + a review date in the PR description; entries get
+# deleted when their allows get wired or removed.
+#
+# Baseline (2026-12): empty — round 1 excised all allows from crates/.
+# The gate exists to keep it that way.

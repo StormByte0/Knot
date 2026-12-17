@@ -13,6 +13,7 @@ mod graph;
 mod indexing;
 mod navigation;
 mod parsing;
+pub(crate) mod perf;
 mod position;
 mod uri;
 

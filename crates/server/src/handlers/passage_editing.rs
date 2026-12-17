@@ -13,7 +13,8 @@
 //!   size / manual `reachable` link / position on one passage.
 //! - **Tier B** — `knot/createPassage`, `knot/deletePassage`,
 //!   `knot/renamePassage` (rename also rewrites manual `reachable`
-//!   declarations naming the old passage).
+//!   declarations naming the old passage), `knot/movePassage`
+//!   (relocates a passage block to another existing twee file).
 //! - **Tier C** — `knot/setStartPassage` (surgical StoryData `start`
 //!   rewrite).
 
@@ -630,6 +631,256 @@ impl ServerState {
             success: true,
             file: Some(file_uri.to_string()),
             line: Some(header_line),
+            error: None,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier B — knot/movePassage
+    // -----------------------------------------------------------------------
+
+    /// `knot/movePassage` — move one passage's whole block (header + body,
+    /// metadata verbatim) from its current file to another existing twee
+    /// file.
+    ///
+    /// Composition of the Tier B create/delete machinery: the block is
+    /// excised from the source file exactly like `knot/deletePassage`
+    /// (WITHOUT link stripping — the name survives the move, so every
+    /// link stays valid) and appended to the target file with the same
+    /// separator logic as `knot/createPassage`, all inside ONE atomic
+    /// `WorkspaceEdit` (two files, two edits — a failure applies neither
+    /// half). Tags, position, group, color, size and the manual
+    /// `reachable` declaration travel with the header line verbatim;
+    /// only the passage's file changes.
+    pub async fn knot_move_passage(
+        &self,
+        params: KnotMovePassageParams,
+    ) -> Result<KnotMovePassageResponse, tower_lsp::jsonrpc::Error> {
+        let inner = self.inner.write().await;
+
+        if !params.workspace_uri.is_empty() {
+            let root = &inner.workspace.root_uri;
+            if params.workspace_uri != root.to_string() {
+                tracing::warn!(
+                    "knot/movePassage: workspace_uri '{}' doesn't match server root '{}' — using server root",
+                    params.workspace_uri,
+                    root
+                );
+            }
+        }
+
+        let Ok(target_uri) = params.target_file.parse::<Url>() else {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("Invalid target file URI: {}", params.target_file)),
+            });
+        };
+
+        let Some(source_uri) = inner.workspace.find_passage_file_uri(&params.passage_name) else {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "Passage '{}' not found in workspace",
+                    params.passage_name
+                )),
+            });
+        };
+
+        // Same file — nothing to do. The host treats this as a skip when
+        // it fans a multi-select move out into per-passage requests.
+        if source_uri == target_uri {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "Passage '{}' already lives in that file",
+                    params.passage_name
+                )),
+            });
+        }
+
+        // ── Text resolution for both ends ──────────────────────────────
+        // The open-documents cache first, then disk — the same policy as
+        // `knot/createPassage`'s target-file resolution (a just-created
+        // file the watcher hasn't reported yet still works).
+        let source_text = if let Some(t) = inner.open_documents.get(&source_uri).cloned() {
+            Some(t)
+        } else if let Ok(path) = source_uri.to_file_path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            Some(text)
+        } else {
+            None
+        };
+        let Some(source_text) = source_text else {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "File text not available for passage '{}' ({})",
+                    params.passage_name, source_uri
+                )),
+            });
+        };
+
+        let target_text = if let Some(t) = inner.open_documents.get(&target_uri).cloned() {
+            Some(t)
+        } else if let Ok(path) = target_uri.to_file_path()
+            && path.exists()
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            Some(text)
+        } else {
+            None
+        };
+        let Some(target_text) = target_text else {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "Target file not found (or unreadable): {}",
+                    params.target_file
+                )),
+            });
+        };
+
+        // ── Locate the passage block in the source (delete's scan) ────
+        let mut header_line: Option<u32> = None;
+        let mut end_line: u32 = source_text.lines().count() as u32;
+        let mut seen_header = false;
+        for (i, line) in source_text.lines().enumerate() {
+            if !line.starts_with("::") {
+                continue;
+            }
+            if !seen_header {
+                let name = helpers::parse_passage_name_from_header(&line[2..]);
+                if name == params.passage_name {
+                    header_line = Some(i as u32);
+                    seen_header = true;
+                }
+            } else {
+                end_line = i as u32;
+                break;
+            }
+        }
+
+        let Some(header_line) = header_line else {
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "Could not find header line for passage '{}' in file {}",
+                    params.passage_name, source_uri
+                )),
+            });
+        };
+
+        // ── Extract the block (header + body), dropping trailing ──────
+        // blank separator lines so the append writes exactly one.
+        let mut block_lines: Vec<&str> = source_text
+            .lines()
+            .skip(header_line as usize)
+            .take((end_line - header_line) as usize)
+            .collect();
+        while block_lines.len() > 1
+            && block_lines.last().is_some_and(|l| l.trim().is_empty())
+        {
+            block_lines.pop();
+        }
+        let block_text = block_lines.join("\n");
+
+        // ── Append position in the target (create's separator logic) ──
+        let target_line_count = target_text.lines().count() as u32;
+        let (insert_line, new_text, moved_header_line): (u32, String, u32) =
+            if target_text.trim().is_empty() {
+                (0u32, format!("{}\n", block_text), 0u32)
+            } else if target_text.ends_with('\n') {
+                (
+                    target_line_count,
+                    format!("\n{}\n", block_text),
+                    target_line_count + 1,
+                )
+            } else {
+                (
+                    target_line_count,
+                    format!("\n{}\n", block_text),
+                    target_line_count,
+                )
+            };
+
+        // ── One atomic WorkspaceEdit: cut from the source, paste to the
+        // target — a failure applies neither half.
+        let changes: HashMap<Url, Vec<LspTextEdit>> = HashMap::from([
+            (
+                source_uri.clone(),
+                vec![LspTextEdit {
+                    range: lsp_types::Range {
+                        start: lsp_types::Position {
+                            line: header_line,
+                            character: 0,
+                        },
+                        end: lsp_types::Position {
+                            line: end_line,
+                            character: 0,
+                        },
+                    },
+                    new_text: String::new(),
+                }],
+            ),
+            (
+                target_uri.clone(),
+                vec![LspTextEdit {
+                    range: lsp_types::Range {
+                        start: lsp_types::Position {
+                            line: insert_line,
+                            character: 0,
+                        },
+                        end: lsp_types::Position {
+                            line: insert_line,
+                            character: 0,
+                        },
+                    },
+                    new_text,
+                }],
+            ),
+        ]);
+
+        drop(inner);
+
+        let workspace_edit = WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        };
+        if let Err(e) = self.client.apply_edit(workspace_edit).await {
+            tracing::error!("knot/movePassage: failed to apply edit: {}", e);
+            return Ok(KnotMovePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("Failed to apply workspace edit: {}", e)),
+            });
+        }
+
+        tracing::info!(
+            "knot/movePassage: moved '{}' from {} to {}",
+            params.passage_name,
+            source_uri,
+            target_uri
+        );
+
+        Ok(KnotMovePassageResponse {
+            success: true,
+            file: Some(target_uri.to_string()),
+            line: Some(moved_header_line),
             error: None,
         })
     }

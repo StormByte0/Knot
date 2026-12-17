@@ -41,8 +41,10 @@ import {
   PassageNodeData,
   GroupNodeData,
   EdgeKind,
+  NodeCategory,
 } from '../types';
 import { vscode } from '../App';
+import type { MovePassageEntry } from './MovePassageModal';
 import ContextMenu, { ContextMenuState } from './ContextMenu';
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -749,13 +751,30 @@ function dagreLayout(
 
 // ── Build React Flow elements from KnotGraphResponse ──────────────────────
 
-function buildElements(
+// Exported for the vitest suite (pure data → elements transform, no DOM).
+export function buildElements(
   data: KnotGraphResponse,
   hiddenEdgeKinds: Set<EdgeKind>,
   sessionPositions?: ReadonlyMap<string, { x: number; y: number }>,
+  hiddenNodeKinds?: ReadonlySet<NodeCategory>,
 ): { nodes: Node[]; edges: Edge[] } {
-  const rawNodes = Array.isArray(data?.nodes) ? data.nodes : [];
+  const rawNodesAll = Array.isArray(data?.nodes) ? data.nodes : [];
   const rawEdges = Array.isArray(data?.edges) ? data.edges : [];
+
+  // Node-category visibility filter (Legend's "Passages" chips), applied
+  // FIRST so every downstream computation (groups, zones, layout, edges)
+  // sees the same filtered world. The start node is immune — hiding the
+  // story's entry point breaks navigation semantics for no clarity win.
+  // Edges touching hidden nodes are dropped by the nodeIdSet check below.
+  const hideNode = (n: KnotGraphNode): boolean => {
+    if (n.is_start) return false;
+    if (hiddenNodeKinds?.has('ghost') && n.is_placeholder) return true;
+    if (hiddenNodeKinds?.has('metadata') && n.is_metadata) return true;
+    if (hiddenNodeKinds?.has('special') && n.is_special) return true;
+    if (hiddenNodeKinds?.has('unreachable') && n.is_unreachable) return true;
+    return false;
+  };
+  const rawNodes = rawNodesAll.filter(n => !hideNode(n));
 
   const groupMembers = new Map<string, string[]>();
   for (const n of rawNodes) {
@@ -1359,6 +1378,8 @@ interface StoryMapActions {
   onCreatePassageAt: (x: number, y: number, prefillName?: string) => void;
   /** Set the story's start passage. */
   onSetStart: (name: string) => void;
+  /** Open the move-to-file modal for these passages ("Move to file…"). */
+  onMovePassages: (passages: MovePassageEntry[]) => void;
   /** Steer the inspector: focus a field or arm the delete confirm. */
   onActionSignal: (
     field: 'rename' | 'reachable' | 'delete' | 'tags' | 'color' | 'group' | 'groupCreate',
@@ -1398,6 +1419,8 @@ interface StoryMapInnerProps extends StoryMapActions {
   onToggleSnap: () => void;
   /** Edge kinds hidden via the Legend chips. */
   hiddenEdgeKinds: Set<EdgeKind>;
+  /** Node categories hidden via the Legend's "Passages" chips. */
+  hiddenNodeKinds: ReadonlySet<NodeCategory>;
 }
 
 function StoryMapInner({
@@ -1420,10 +1443,12 @@ function StoryMapInner({
   snapEnabled,
   onToggleSnap,
   hiddenEdgeKinds,
+  hiddenNodeKinds,
   onSelectionChange,
   onOpenPassage,
   onCreatePassageAt,
   onSetStart,
+  onMovePassages,
   onActionSignal,
   onRequestRefresh,
   onRequestSaveLayout,
@@ -1457,6 +1482,8 @@ function StoryMapInner({
   const skipNextViewportRestoreRef = useRef(false);
   const nodesRef = useRef<Node[]>([]);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  const edgesRef = useRef<Edge[]>([]);
+  useEffect(() => { edgesRef.current = edges; }, [edges]);
 
   // ── Selection bookkeeping (multi-select aware) ───────────────────────
   // selectedIdsRef mirrors React Flow's selection so keyboard handlers and
@@ -1536,6 +1563,7 @@ function StoryMapInner({
       graphData,
       hiddenEdgeKinds,
       sessionPositionsRef.current,
+      hiddenNodeKinds,
     );
 
     // Preserve the whole selection across rebuilds (metadata edits and
@@ -1581,7 +1609,7 @@ function StoryMapInner({
         setViewport(vp, { duration: 0 });
       });
     }
-  }, [graphData, hiddenEdgeKinds, setNodes, setEdges, fitView, setViewport, getViewport, onSelectionChange]);
+  }, [graphData, hiddenEdgeKinds, hiddenNodeKinds, setNodes, setEdges, fitView, setViewport, getViewport, onSelectionChange]);
 
   // ── Live group bounds ──────────────────────────────────────────────────
   // Whenever passage nodes move (drag, nudge, group move), recompute every
@@ -1606,7 +1634,7 @@ function StoryMapInner({
       for (const g of groups) {
         const members = ((g.data as GroupNodeData).memberIds ?? [])
           .map(id => passageById.get(id))
-          .filter((m): m is Node => !!m);
+          .filter((m): m is Node => !!m && !m.hidden);
         if (members.length === 0) continue;
 
         const pad = 26;
@@ -1693,6 +1721,160 @@ function StoryMapInner({
       return { ...e, style: { ...e.style, opacity: connected ? undefined : 0.06 } };
     }));
   }, [searchQuery, selectedTags, setNodes, setEdges]);
+
+  // ── Reachability focus mode (local graph) ───────────────────────────
+  // Shows only the passages reachable within N hops downstream of a root
+  // passage — literally "the player's journey from here". Hidden flags
+  // (this effect) are orthogonal to the dimming flags (search effect)
+  // above, so the two filters compose. Group boxes are hidden when none
+  // of their members is reachable; the group-bounds effect above already
+  // sizes boxes from VISIBLE members only.
+
+  const [focusMode, setFocusMode] = useState<{ root: string; depth: number } | null>(null);
+  const focusModeRef = useRef<{ root: string; depth: number } | null>(null);
+  useEffect(() => { focusModeRef.current = focusMode; }, [focusMode]);
+  const focusSavedViewportRef = useRef<{ x: number; y: number; zoom: number } | null>(null);
+  const DEFAULT_FOCUS_DEPTH = 2;
+  const MAX_FOCUS_DEPTH = 15;
+
+  const exitFocusMode = useCallback(() => {
+    setFocusMode(null);
+    if (focusSavedViewportRef.current) {
+      setViewport(focusSavedViewportRef.current, { duration: 280 });
+      focusSavedViewportRef.current = null;
+    }
+  }, [setViewport]);
+
+  useEffect(() => {
+    // Compute the reachable set: BFS downstream over the RENDERED edges
+    // (the kind filter from the Legend is already applied to `edges`).
+    let reachable: Set<string> | null = null;
+    if (focusMode) {
+      const adjacency = new Map<string, string[]>();
+      for (const e of edgesRef.current) {
+        if (e.source === e.target) continue;
+        let targets = adjacency.get(e.source);
+        if (!targets) {
+          targets = [];
+          adjacency.set(e.source, targets);
+        }
+        targets.push(e.target);
+      }
+      reachable = new Set([focusMode.root]);
+      let frontier = [focusMode.root];
+      for (let d = 0; d < focusMode.depth && frontier.length > 0; d++) {
+        const next: string[] = [];
+        for (const id of frontier) {
+          for (const t of adjacency.get(id) ?? []) {
+            if (!reachable.has(t)) {
+              reachable.add(t);
+              next.push(t);
+            }
+          }
+        }
+        frontier = next;
+      }
+    }
+    const inSet = (id: string) => reachable?.has(id) ?? true;
+
+    // Guarded writes: bail out (same identity) when nothing changes, so
+    // the effect can safely re-run on every `edges` rebuild without
+    // looping (same discipline as the group-bounds effect above).
+    setNodes(nds => {
+      let changed = false;
+      const next = nds.map(n => {
+        if (n.type === 'group') {
+          const members = (n.data as GroupNodeData).memberIds ?? [];
+          const vis = focusMode ? members.some(id => inSet(id)) : true;
+          if ((!!n.hidden) === vis) return n;
+          changed = true;
+          return { ...n, hidden: !vis };
+        }
+        if (n.type !== 'passage') return n;
+        const vis = inSet(n.id);
+        if ((!!n.hidden) === vis) return n;
+        changed = true;
+        return { ...n, hidden: !vis };
+      });
+      return changed ? next : nds;
+    });
+
+    setEdges(eds => {
+      let changed = false;
+      const next = eds.map(e => {
+        const vis = inSet(e.source) && inSet(e.target);
+        if ((!!e.hidden) === vis) return e;
+        changed = true;
+        return { ...e, hidden: !vis };
+      });
+      return changed ? next : eds;
+    });
+  }, [focusMode, edges, setNodes, setEdges]);
+
+  // Fit the visible set once when the root or depth changes (not on every
+  // rebuild-driven re-run of the filter effect above).
+  useEffect(() => {
+    if (!focusMode) return;
+    const t = setTimeout(() => {
+      const visibleIds = nodesRef.current
+        .filter(n => n.type === 'passage' && !n.hidden)
+        .map(n => ({ id: n.id }));
+      if (visibleIds.length > 0) {
+        fitView({ nodes: visibleIds, padding: 0.15, duration: 320 });
+      }
+    }, 60);
+    return () => clearTimeout(t);
+  }, [focusMode, fitView]);
+
+  // ── Dagre auto-arrange (selection or whole story) ───────────────────
+  // Re-lays the target passages with the same dagre pass the initial
+  // layout uses for unpositioned nodes, then persists through the normal
+  // position-update path (identical semantics to a drag: session-anchor
+  // immediately, debounced header write). Metadata passages stay put —
+  // they live in their own column, not the flow.
+
+  const arrangePassages = useCallback((ids: Set<string> | null) => {
+    const targets = nodesRef.current.filter(n => {
+      if (n.type !== 'passage') return false;
+      const d = n.data as PassageNodeData;
+      if (d.is_placeholder || d.is_metadata) return false;
+      return ids === null || ids.has(n.id);
+    });
+    if (targets.length === 0) return;
+
+    const idSet = new Set(targets.map(n => n.id));
+    const subEdges: Edge[] = edgesRef.current
+      .filter(e => idSet.has(e.source) && idSet.has(e.target))
+      .map((e, i) => ({ id: `arrange-${i}`, source: e.source, target: e.target }));
+
+    const positions = dagreLayout(targets, subEdges, 'LR');
+
+    const updates: KnotPositionUpdate[] = [];
+    for (const n of targets) {
+      const p = positions.get(n.id);
+      if (!p) continue;
+      const d = n.data as PassageNodeData;
+      updates.push({
+        passage_name: n.id,
+        position_x: Math.round(p.x),
+        position_y: Math.round(p.y),
+        group: d.group,
+        color: d.metadata_color,
+      });
+    }
+    if (updates.length === 0) return;
+
+    setNodes(nds => nds.map(n => {
+      const p = positions.get(n.id);
+      if (!p) return n;
+      return { ...n, position: { x: Math.round(p.x), y: Math.round(p.y) } };
+    }));
+    rememberSessionPositions(updates);
+    debouncedPositionUpdate(updates);
+    requestAnimationFrame(() => {
+      fitView({ nodes: updates.map(u => ({ id: u.passage_name })), padding: 0.12, duration: 400 });
+    });
+  }, [setNodes, rememberSessionPositions, debouncedPositionUpdate, fitView]);
 
   // ── Fit view ───────────────────────────────────────────────────────────
 
@@ -2261,6 +2443,7 @@ function StoryMapInner({
       minimapOn: showMiniMap,
       legendOn: showLegend,
       snapOn: snapEnabled,
+      focusActive: !!focusModeRef.current,
     });
   }, [setNodes, onSelectionChange, showMiniMap, showLegend, snapEnabled]);
 
@@ -2277,6 +2460,7 @@ function StoryMapInner({
       minimapOn: showMiniMap,
       legendOn: showLegend,
       snapOn: snapEnabled,
+      focusActive: !!focusModeRef.current,
     });
   }, [screenToFlowPosition, showMiniMap, showLegend, snapEnabled]);
 
@@ -2286,6 +2470,39 @@ function StoryMapInner({
       if (node) openPassageNode(node);
     },
     onRename: (_nodeId: string) => onActionSignal('rename'),
+    onMoveToFile: (nodeId: string) => {
+      // The whole selection when the right-clicked node is part of one,
+      // the node alone otherwise.
+      const ids = selectedIdsRef.current.has(nodeId) && selectedIdsRef.current.size > 1
+        ? selectedIdsRef.current
+        : new Set([nodeId]);
+      const passages = nodesRef.current
+        .filter(n => n.type === 'passage' && ids.has(n.id))
+        .map(n => {
+          const d = n.data as PassageNodeData;
+          return { name: d.label, file: d.file };
+        })
+        .filter(p => !!p.name && !!p.file);
+      if (passages.length > 0) onMovePassages(passages);
+    },
+    onFocusReachable: (nodeId: string) => {
+      const node = nodesRef.current.find(n => n.id === nodeId);
+      if (!node || node.type !== 'passage') return;
+      if (!focusModeRef.current) {
+        // Entering: remember the viewport so Exit restores the view.
+        try {
+          const vp = getViewport();
+          focusSavedViewportRef.current = { x: vp.x, y: vp.y, zoom: vp.zoom };
+        } catch { /* not ready */ }
+      }
+      setFocusMode({
+        root: node.id,
+        depth: focusModeRef.current?.depth ?? DEFAULT_FOCUS_DEPTH,
+      });
+    },
+    onArrangeSelection: () => arrangePassages(new Set(selectedIdsRef.current)),
+    onArrangeStory: () => arrangePassages(null),
+    onExitFocus: exitFocusMode,
     onSetStart: (nodeId: string) => {
       const node = nodesRef.current.find(n => n.id === nodeId);
       if (node) {
@@ -2334,7 +2551,7 @@ function StoryMapInner({
     onToggleMiniMap: onToggleMiniMap,
     onToggleLegend: onToggleLegend,
     onToggleSnap: onToggleSnap,
-  }), [openPassageNode, onActionSignal, onSetStart, onCreatePassageAt, onNewPassageAtViewCenter, fitView, zoomIn, zoomOut, selectAllPassages, clearSelection, onFindPassages, onRequestSaveLayout, onRequestRefresh, onToggleMiniMap, onToggleLegend, onToggleSnap]);
+  }), [openPassageNode, onActionSignal, onSetStart, onMovePassages, arrangePassages, exitFocusMode, getViewport, onCreatePassageAt, onNewPassageAtViewCenter, fitView, zoomIn, zoomOut, selectAllPassages, clearSelection, onFindPassages, onRequestSaveLayout, onRequestRefresh, onToggleMiniMap, onToggleLegend, onToggleSnap]);
 
   // ── Zoom helpers (widget + keyboard) ──────────────────────────────────
 
@@ -2379,6 +2596,12 @@ function StoryMapInner({
         return;
       }
       if (e.key === 'Escape') {
+        // One press, one action: exiting focus mode takes precedence over
+        // deselecting (the chip's × and Esc agree).
+        if (focusModeRef.current) {
+          exitFocusMode();
+          return;
+        }
         clearSelection();
         return;
       }
@@ -2476,7 +2699,7 @@ function StoryMapInner({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onActionSignal, navigateToNode, selectAllPassages, clearSelection, fitView, goBack, goForward, zoomIn, zoomOut, zoomTo, setNodes, debouncedPositionUpdate, rememberSessionPositions, snapEnabled]);
+  }, [onActionSignal, navigateToNode, selectAllPassages, clearSelection, exitFocusMode, fitView, goBack, goForward, zoomIn, zoomOut, zoomTo, setNodes, debouncedPositionUpdate, rememberSessionPositions, snapEnabled]);
 
   // ── Tooltip (ref-based to avoid re-render on every mousemove) ──────────
 
@@ -2531,6 +2754,16 @@ function StoryMapInner({
     return d.color || COLORS.normal;
   }, []);
 
+  // ── Focus chip data (local graph mode) ─────────────────────────────────
+
+  const focusRootLabel = focusMode
+    ? ((nodes.find(n => n.id === focusMode.root)?.data as PassageNodeData | undefined)?.label
+      ?? focusMode.root)
+    : '';
+  const focusShownCount = focusMode
+    ? nodes.filter(n => n.type === 'passage' && !n.hidden).length
+    : 0;
+
   return (
     <GroupActionsContext.Provider value={groupActions}>
       <div
@@ -2561,6 +2794,11 @@ function StoryMapInner({
           minZoom={MIN_ZOOM}
           maxZoom={MAX_ZOOM}
           fitView={false}
+          // Drag snapping (the context-menu "Snap to grid" toggle): the
+          // toggle previously only affected arrow-key nudges — wire it into
+          // React Flow's own drag path so drags snap like Twine's map.
+          snapToGrid={snapEnabled}
+          snapGrid={[GRID_SNAP, GRID_SNAP]}
           // Mouse map:
           //   left-drag on pane  → marquee (multi-)selection
           //   left-drag on node  → move node(s)
@@ -2610,6 +2848,37 @@ function StoryMapInner({
           onFit={() => fitView({ padding: 0.12, duration: 280 })}
           onPreset={v => (v === 'fit' ? fitView({ padding: 0.12, duration: 280 }) : zoomTo(v))}
         />
+        {focusMode && (
+          <div className="focus-chip" title={`Reachable from "${focusRootLabel}" within ${focusMode.depth} hop${focusMode.depth === 1 ? '' : 's'} — Esc exits`}>
+            <span className="focus-chip__dot" aria-hidden="true" />
+            <span className="focus-chip__label">
+              Focus: {focusRootLabel} · {focusMode.depth} hop{focusMode.depth === 1 ? '' : 's'} · {focusShownCount} shown
+            </span>
+            <button
+              className="focus-chip__btn"
+              title="Fewer hops"
+              disabled={focusMode.depth <= 1}
+              onClick={() => setFocusMode({ root: focusMode.root, depth: focusMode.depth - 1 })}
+            >
+              −
+            </button>
+            <button
+              className="focus-chip__btn"
+              title="More hops"
+              disabled={focusMode.depth >= MAX_FOCUS_DEPTH}
+              onClick={() => setFocusMode({ root: focusMode.root, depth: focusMode.depth + 1 })}
+            >
+              ＋
+            </button>
+            <button
+              className="focus-chip__btn focus-chip__btn--close"
+              title="Exit focus view (Esc)"
+              onClick={exitFocusMode}
+            >
+              ×
+            </button>
+          </div>
+        )}
         <NodeTooltip tip={tooltip} />
         {ctxMenu && (
           <ContextMenu menu={ctxMenu} actions={ctxActions} onClose={closeCtxMenu} />
@@ -2645,6 +2914,8 @@ interface StoryMapProps extends StoryMapActions {
   onToggleSnap: () => void;
   /** Edge kinds hidden via the Legend chips. */
   hiddenEdgeKinds: Set<EdgeKind>;
+  /** Node categories hidden via the Legend's "Passages" chips. */
+  hiddenNodeKinds: ReadonlySet<NodeCategory>;
 }
 
 export default function StoryMap(props: StoryMapProps) {

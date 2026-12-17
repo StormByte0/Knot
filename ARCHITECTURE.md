@@ -156,6 +156,26 @@ actual work.
   `where`), story formats directory discovery, indexing logic, URI
   conversion.
 
+#### Protocol note: `version: null` on diagnostics (R2-9A)
+
+`publishDiagnostics` optionally carries the document's LSP version. Knot
+stamps the version **only for documents the editor has opened** (via
+`didOpen`/`didChange`); files that were only indexed or discovered by the
+file watcher are published with `version: null`. Two observable
+consequences, both intentional:
+
+1. A client that tracks versions sees a `null` → versioned transition
+   for a file the first time the user opens it in the editor. The `null`
+   publications are valid snapshots; they simply predate any editor
+   buffer.
+2. Versioned publications always carry the version of the edit that
+   produced them (single-flight worker, Fix 2), so ordering by version is
+   sound *within* an opened file's stream.
+
+Clients that ignore `version` (the majority) are unaffected. If a client
+needs an unambiguous "current state" marker for never-opened files, the
+`knot/graph` request is the authoritative snapshot instead.
+
 ---
 
 ## VS Code Extension

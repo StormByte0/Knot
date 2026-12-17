@@ -29,18 +29,30 @@ export interface ContextMenuState {
   minimapOn?: boolean;
   legendOn?: boolean;
   snapOn?: boolean;
+  /** Whether reachability focus mode is currently active (pane menu). */
+  focusActive?: boolean;
 }
 
 export interface ContextMenuActions {
   onOpen: (nodeId: string) => void;
   onRename: (nodeId: string) => void;
+  /** Move the passage (or whole multi-selection) to another twee file. */
+  onMoveToFile: (nodeId: string) => void;
   onSetStart: (nodeId: string) => void;
   onManualLink: (nodeId: string) => void;
+  /** Focus mode: show only what's reachable within N hops of the node. */
+  onFocusReachable: (nodeId: string) => void;
   onEditTags: () => void;
   onEditColor: () => void;
   onEditGroup: () => void;
   /** Group the current multi-selection into a new named group. */
   onGroupSelected: () => void;
+  /** Dagre-arrange the current selection. */
+  onArrangeSelection: () => void;
+  /** Dagre-arrange the whole story (metadata passages stay put). */
+  onArrangeStory: () => void;
+  /** Exit reachability focus mode. */
+  onExitFocus: () => void;
   /** Group menu: dissolve (clears `group` on every member). */
   onDissolveGroup: (groupId: string) => void;
   /** Group menu: rename (opens the app-shell name prompt). */
@@ -121,6 +133,8 @@ export default function ContextMenu({
             {item('Color…', () => actions.onEditColor())}
             {item('Group…', () => actions.onEditGroup())}
             {item(`Group selected (${menu.selectionCount})…`, () => actions.onGroupSelected(), { hint: 'G' })}
+            {item(`Move ${menu.selectionCount} to file…`, () => actions.onMoveToFile(menu.nodeId!))}
+            {item('Auto-arrange selection', () => actions.onArrangeSelection())}
             {sep('m-s2')}
             {item(`Delete ${menu.selectionCount} passages`, () => actions.onDelete(menu.nodeId!), { hint: 'Del', danger: true })}
           </>
@@ -128,11 +142,15 @@ export default function ContextMenu({
           <>
             {item('Open in editor', () => actions.onOpen(menu.nodeId!), { hint: 'Click' })}
             {item('Rename…', () => actions.onRename(menu.nodeId!), { hint: 'F2 · 2×click label' })}
+            {item('Move to file…', () => actions.onMoveToFile(menu.nodeId!))}
             {sep('n-s1')}
             {item('Set as start passage', () => actions.onSetStart(menu.nodeId!), {
               disabled: menu.isStart,
             })}
             {item('Manual link…', () => actions.onManualLink(menu.nodeId!))}
+            {item('Focus reachable from here', () => actions.onFocusReachable(menu.nodeId!), {
+              hint: 'local graph',
+            })}
             {item('Tags & color…', () => actions.onEditTags())}
             {sep('n-s2')}
             {item('Delete passage', () => actions.onDelete(menu.nodeId!), { hint: 'Del', danger: true })}
@@ -163,6 +181,7 @@ export default function ContextMenu({
           {item('Find passages…', () => actions.onFind(), { hint: '/' })}
           {sep('p-s1')}
           {label('View', 'p-v')}
+          {menu.focusActive && item('Exit focus view', () => actions.onExitFocus(), { hint: 'Esc' })}
           {item('Zoom to fit', () => actions.onFitView(), { hint: 'F / 1' })}
           {item('Zoom in', () => actions.onZoomIn(), { hint: '+ / Scroll' })}
           {item('Zoom out', () => actions.onZoomOut(), { hint: '−' })}
@@ -173,6 +192,7 @@ export default function ContextMenu({
           })}
           {sep('p-s2')}
           {label('Layout', 'p-l')}
+          {item('Auto-arrange story', () => actions.onArrangeStory(), { hint: 'dagre' })}
           {item('Snap to grid', () => actions.onToggleSnap(), { checked: !!menu.snapOn })}
           {item('Save layout', () => actions.onSaveLayout())}
           {item('Refresh graph', () => actions.onRefresh())}

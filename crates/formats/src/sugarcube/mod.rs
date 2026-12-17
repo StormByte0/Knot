@@ -48,6 +48,31 @@
 //! 3. Named specials → SugarCube parser (registries now warm)
 //! 4. Normal passages → SugarCube parser (can query all registries)
 //! 5. Stylesheets/StoryData → skip or minimal processing
+//!
+//! ## Family contract (R2-6A, round 2)
+//!
+//! The `sugarcube/` tree was split out of this module's god-file
+//! (round-1 Fix 5b, PR-6): `parser/`, `macros/`, `registries/`, `graph/`,
+//! `js/`, `css/`, `lsp/`, and the sibling files that remained here. That
+//! split made ~30 items `pub(super)`/`pub(crate)` — a de-facto internal
+//! API that nothing currently pins. The contract, enforced socially here
+//! and (later) mechanically by an export-set gate:
+//!
+//! - **Responsibility.** This module owns SugarCube *format semantics*:
+//!   the parse pipeline above, the format-plugin entry points
+//!   (`parse_mut`, completions, hover, diagnostics, variable tracking),
+//!   and the dispatch into the sub-families. It must stay free of
+//!   server-side concerns (LSP wire types, handler state).
+//! - **Cross-family surface.** Sub-families may only reach each other
+//!   through the items this module re-exports or the `pub(crate)`
+//!   entries listed in each family's own header. If a sibling needs one
+//!   more function from another family, the call goes through this
+//!   module (or the family's mod.rs) — adding the re-export is the
+//!   reviewable act; reaching around it regrows the god-file coupling
+//!   the split removed.
+//! - **Intra-family privacy.** Helpers inside one family stay private to
+//!   it. `pub(super)` on a family member means "my parent dispatches
+//!   this", nothing broader.
 
 // Subdirectory modules (new organization)
 pub mod css;

@@ -1,5 +1,27 @@
 //! Hover handler: macro, variable, link, passage, and global object hover.
 //!
+//! ## Family contract (R2-6A, round 2)
+//!
+//! The `hover/` family was split out of the former god-file `hover.rs`
+//! (round-1 Fix 5b, PR-5) into per-hover-type siblings
+//! (`macro_arg.rs`, `macros.rs`, `variable.rs`, `link.rs`, `passage.rs`,
+//! `global.rs`, `template.rs`, `operator.rs`, `function.rs`,
+//! `property.rs`, `markup.rs`, `close_tag.rs`). That split made ~23
+//! items `pub(super)` — a de-facto internal API that nothing currently
+//! pins. The contract:
+//!
+//! - **Responsibility.** This family owns hover *resolution and
+//!   formatting only* — taking cursor + state, resolving what the
+//!   cursor names, delegating semantic content to the format plugin,
+//!   and shaping the Markdown hover. No diagnostics, no edits.
+//! - **Cross-family surface.** Siblings coordinate through this `mod.rs`
+//!   (the shared entry point and its `pub(crate)` helpers); a sibling
+//!   needing a function from a *different* handler family goes through
+//!   that family's public surface, never by widening its own visibility.
+//! - **Intra-family privacy.** `pub(super)` items here mean "dispatched
+//!   from this mod.rs", nothing broader. Intra-family helpers stay
+//!   private to their file.
+//!
 //! Provides rich hover information for format-specific constructs by delegating
 //! to the active format plugin:
 //! - Macro arg ref hover (inner layer: passage-ref args inside macros)

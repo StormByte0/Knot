@@ -9,6 +9,7 @@ use crate::state::ServerState;
 use knot_formats::plugin as fmt_plugin;
 use lsp_types::*;
 use std::time::Duration;
+use url::Url;
 
 pub(crate) async fn initialize(
     state: &ServerState,
@@ -24,12 +25,25 @@ pub(crate) async fn initialize(
     // the spawn idempotent — the receiver can only be taken once.
     if let Some(rx) = state.diagnostics_rx.lock().await.take() {
         let tunables = crate::handlers::sync::WorkerTunables::default();
+        // Wave-0 instrumentation: wrap the per-cycle analysis closure so
+        // each single-flight cycle's duration lands in the worker-cycle
+        // histogram (R2-1's "unit of work" — the number that decides
+        // whether scoped analysis (R2-1B) is ever worth its risk).
+        let perf = state.perf.clone();
+        let timed_analyze = move |inner: &crate::state::ServerStateInner,
+                                  uri: &Url|
+              -> crate::handlers::sync::VersionedDiagnostics {
+            let start = std::time::Instant::now();
+            let out = crate::handlers::sync::did_change_phase2(inner, uri);
+            perf.worker_cycle.record_us(start.elapsed().as_micros() as u64);
+            out
+        };
         tokio::spawn(crate::handlers::sync::run_diagnostics_worker(
             state.client.clone(),
             state.inner.clone(),
             rx,
             tunables,
-            crate::handlers::sync::did_change_phase2,
+            timed_analyze,
         ));
         tracing::info!(
             quiet_slice_ms = tunables.quiet_slice.as_millis() as u64,

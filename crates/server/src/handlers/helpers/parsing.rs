@@ -775,4 +775,101 @@ mod tests {
         let result = replace_passage_with_error(&doc, "missing", "boom");
         assert!(result.is_none());
     }
+
+    // ── DT2 (round 2): fault-injection test for the catch_unwind
+    // containment in `parse_with_format_plugin` ────────────────────────
+    //
+    // The merge-side panic semantics were covered by the M3 tests above,
+    // but the containment itself — a plugin whose `parse_mut` panics must
+    // not kill the server, and must degrade to an empty document plus a
+    // `knot-panic` diagnostic — was previously "believed correct, not
+    // tested correct". The FormatRegistry's `register()` is the test
+    // seam: a fault-injection plugin needs no production hooks.
+
+    /// A minimal format plugin whose `parse_mut` always panics — the
+    /// fault injector. Everything else is the trait's smallest legal
+    /// surface (`special_passages` empty, incremental parse unsupported,
+    /// registry removals as no-ops).
+    struct PanickingPlugin;
+
+    impl fmt_plugin::FormatPlugin for PanickingPlugin {
+        fn format(&self) -> StoryFormat {
+            StoryFormat::SugarCube
+        }
+        fn special_passages(&self) -> Vec<fmt_plugin::SpecialPassageDef> {
+            Vec::new()
+        }
+        fn display_name(&self) -> &str {
+            "PanicTest"
+        }
+    }
+
+    impl fmt_plugin::FormatPluginMut for PanickingPlugin {
+        fn parse_mut(&mut self, _uri: &Url, _text: &str) -> fmt_plugin::ParseResult {
+            panic!("fault injection: parser exploded");
+        }
+        fn parse_passage_mut(
+            &mut self,
+            _passage_name: &str,
+            _passage_tags: &[String],
+            _passage_text: &str,
+            _file_uri: &str,
+            _passage_offset: usize,
+        ) -> Option<fmt_plugin::ParseResult> {
+            // Not exercised by this test; the simplest legal answer.
+            None
+        }
+        fn remove_file_from_registries(&mut self, _file_uri: &str) {}
+        fn remove_passage_from_registries(&mut self, _passage_name: &str, _file_uri: &str) {}
+    }
+
+    /// The panic is contained: the call returns (empty doc, degraded
+    /// ParseResult) instead of unwinding, and the degraded result is
+    /// machine-recognizable (`knot-panic` code, message naming the
+    /// panic payload) so a panic never masquerades as a clean parse.
+    #[test]
+    fn parse_with_format_plugin_contains_plugin_panic() {
+        let mut registry = fmt_plugin::FormatRegistry::new();
+        registry.register(Box::new(PanickingPlugin));
+
+        let uri = Url::parse("file:///fault.tw").unwrap();
+        let text = ":: Alpha\nalpha body\n";
+
+        // If the containment fails, this test itself panics — that IS
+        // the failure signal.
+        let (doc, result) = parse_with_format_plugin(
+            &mut registry,
+            &uri,
+            text,
+            StoryFormat::SugarCube,
+            0,
+        );
+
+        // Degraded document: no passages, but the text snapshot survives
+        // so later re-parses can proceed from real content.
+        assert!(doc.passages.is_empty(), "panicked parse must not fabricate passages");
+        let snapshotted_text: String = doc
+            .snapshot
+            .as_ref()
+            .map(|s| s.rope.to_string())
+            .unwrap_or_default();
+        assert_eq!(snapshotted_text.trim(), text.trim());
+
+        // Degraded ParseResult: one diagnostic group, error severity,
+        // knot-panic code, message carries the panic payload.
+        assert_eq!(result.passages.len(), 0);
+        assert_eq!(result.token_groups.len(), 0);
+        assert_eq!(result.diagnostic_groups.len(), 1);
+        let group = &result.diagnostic_groups[0];
+        assert_eq!(group.passage_name, "");
+        assert_eq!(group.diagnostics.len(), 1);
+        let diag = &group.diagnostics[0];
+        assert_eq!(diag.code, "knot-panic");
+        assert_eq!(
+            diag.severity,
+            fmt_plugin::FormatDiagnosticSeverity::Error
+        );
+        assert!(diag.message.contains("fault injection: parser exploded"));
+        assert!(!result.is_complete, "degraded parse must not report completion");
+    }
 }

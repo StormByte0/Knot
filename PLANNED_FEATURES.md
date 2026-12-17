@@ -12,13 +12,30 @@
 **Goal:** Streamline restructuring as stories grow.
 
 * **Move to New File:** Extract selected passages into individual files with automatic cleanup of the source file.
+  * **Partially IMPLEMENTED (2026-12, shipped in v2.1.0):** moving passages
+    between *existing* files is live from the Story Map ("Move to file…" on a
+    node or a multi-selection; `knot/movePassage` relocates the whole block —
+    header, body, metadata — atomically, links unaffected). Extracting into a
+    *new* file (create the file as part of the move) remains planned.
 * **Bulk Operations:** Move passages between existing files, split large files, or merge multiple files.
+  * **Partially IMPLEMENTED (2026-12):** multi-select "Move N to file…" fans
+    out into per-passage moves with one refresh. Splitting/merging files and
+    bulk extraction-to-new-file remain planned.
 
 ## 3. Story Map UX Improvements
 
 **Goal:** Make navigation and editing more intuitive.
 
 * **Interactive Graph:** Support for double-click navigation, multi-selection, and right-click context menus for quick edits.
+  * **IMPLEMENTED (2026-10 – 2026-12, shipped in v2.1.0):** single-click /
+    double-click / Enter navigation, marquee + modifier multi-selection with
+    bulk editing, right-click context menus on nodes / groups / ghost nodes /
+    the pane, an Inspector panel, a find palette, a file navigator rail,
+    create/rename/delete/move/set-start/bulk-metadata editing from the map,
+    a reachability focus mode ("local graph", N-hop BFS view), and dagre
+    auto-arrange (whole story or selection). Game-loop (SCC) visualization
+    remains stashed behind `knot.storyMap.gameLoops` (default off — see
+    ROADMAP).
 
 ## 4. Improved Syntax Highlighting
 

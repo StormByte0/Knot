@@ -268,6 +268,10 @@ impl ServerState {
                     element_shape: node
                         .element_shape
                         .map(|shape| Box::new(convert_property_node(*shape))),
+                    // R2-4 (round 2): subtree read/write propagation flags,
+                    // passed through from the format plugin's tree build.
+                    has_read_descendant: node.has_read_descendant,
+                    has_write_descendant: node.has_write_descendant,
                 }
             })
             .collect();

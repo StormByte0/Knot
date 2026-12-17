@@ -421,6 +421,15 @@ export function registerCommands(deps: CommandDeps): void {
                             `Knot: Re-indexed ${result?.files_indexed || 0} files.`,
                         );
                     }
+                    // The server wipes and rebuilds its workspace during a
+                    // re-index; `knot/graph` requests racing that window
+                    // can legitimately see zero passages. Re-pull once the
+                    // request returns (indexing is complete server-side by
+                    // then) so the Story Map reflects the fresh state
+                    // instead of keeping whatever mid-reindex snapshot it
+                    // last got (the "graph disappears after re-index"
+                    // variant of the blank-map bug).
+                    deps.storyMapPanel?.refreshGraph();
                 } catch (e) {
                     vscode.window.showErrorMessage(
                         `Failed to re-index workspace: ${formatError(e)}`,

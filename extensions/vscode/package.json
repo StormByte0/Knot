@@ -295,7 +295,9 @@
           },
           "knot.build.flags": {
             "type": "array",
-            "items": { "type": "string" },
+            "items": {
+              "type": "string"
+            },
             "default": [],
             "description": "Additional command-line flags to pass to Tweego on every build (e.g. [\"--no-trim\", \"--twee2-compat\"]). Merged with flags from .vscode/knot.json. See Tweego docs for available flags.",
             "scope": "workspace"
@@ -308,77 +310,143 @@
         "properties": {
           "knot.diagnostics.broken-link": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "warning",
             "description": "Links pointing to a non-existent passage.",
             "scope": "workspace"
           },
           "knot.diagnostics.unreachable-passage": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "warning",
             "description": "Passages that no link ever reaches.",
             "scope": "workspace"
           },
           "knot.diagnostics.uninitialized-variable": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "warning",
             "description": "Variable read before being assigned a value.",
             "scope": "workspace"
           },
           "knot.diagnostics.unused-variable": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "hint",
             "description": "Variable declared but never read.",
             "scope": "workspace"
           },
           "knot.diagnostics.redundant-write": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "hint",
             "description": "Variable written twice with no read in between.",
             "scope": "workspace"
           },
           "knot.diagnostics.duplicate-passage-name": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "error",
             "description": "Two or more passages share the same name (builds will fail).",
             "scope": "workspace"
           },
           "knot.diagnostics.empty-passage": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "hint",
             "description": "Passage with no body content.",
             "scope": "workspace"
           },
           "knot.diagnostics.dead-end-passage": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "info",
             "description": "Passage with no outgoing links (player cannot leave).",
             "scope": "workspace"
           },
           "knot.diagnostics.invalid-passage-name": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "warning",
             "description": "Passage name contains characters that may break links.",
             "scope": "workspace"
           },
           "knot.diagnostics.complex-passage": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "hint",
             "description": "Passage has too many outgoing links (default threshold: 6). Consider splitting.",
             "scope": "workspace"
           },
           "knot.diagnostics.large-passage": {
             "type": "string",
-            "enum": ["error", "warning", "info", "hint", "off"],
+            "enum": [
+              "error",
+              "warning",
+              "info",
+              "hint",
+              "off"
+            ],
             "default": "hint",
             "description": "Passage exceeds the recommended word count (default threshold: 500 words). Consider splitting.",
             "scope": "workspace"
@@ -456,7 +524,11 @@
           },
           "knot.trace.server": {
             "type": "string",
-            "enum": ["off", "messages", "verbose"],
+            "enum": [
+              "off",
+              "messages",
+              "verbose"
+            ],
             "default": "off",
             "description": "Trace level for language server communication. Set to 'verbose' when debugging LSP issues, then check the 'Knot' output channel.",
             "enumDescriptions": [
@@ -477,7 +549,7 @@
         "path": "./themes/knot-dark.json"
       },
       {
-        "label": "Knot Dark \u2014 Tokens Only",
+        "label": "Knot Dark — Tokens Only",
         "uiTheme": "vs-dark",
         "path": "./themes/knot-dark-tokens.json"
       },
@@ -487,7 +559,7 @@
         "path": "./themes/knot-light.json"
       },
       {
-        "label": "Knot Light \u2014 Tokens Only",
+        "label": "Knot Light — Tokens Only",
         "uiTheme": "vs",
         "path": "./themes/knot-light-tokens.json"
       }
@@ -1566,7 +1638,9 @@
     "lint": "eslint src",
     "build:webview": "cd webview && npm ci && npm run build",
     "build:all": "npm run build:webview && npm run compile",
-    "vsce:pack": "vsce package"
+    "vsce:pack": "vsce package",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
@@ -1575,7 +1649,8 @@
     "@typescript-eslint/parser": "^8.30.0",
     "@vscode/vsce": "^4.0.0",
     "eslint": "^10.13.0",
-    "typescript": "^5.3.3"
+    "typescript": "^5.3.3",
+    "vitest": "^3.2.7"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

@@ -169,6 +169,12 @@ pub struct ServerState {
     /// lifecycle guarantees `initialize` completes before any `didChange`
     /// is routed, so taking it there cannot lose a ping.
     pub diagnostics_rx: Mutex<Option<watch::Receiver<(Url, u64)>>>,
+    /// Wave-0 latency instrumentation (round 2): fixed-bucket histograms
+    /// for the Phase-1 write-lock wait and the worker cycle duration.
+    /// Lives OUTSIDE the inner RwLock — recording lock waits must not
+    /// itself take the lock. `Arc` so the worker task can record cycle
+    /// durations through a clone of the handle.
+    pub perf: std::sync::Arc<crate::handlers::helpers::perf::PerfStats>,
 }
 
 impl ServerState {
@@ -206,6 +212,7 @@ impl ServerState {
             semantic_refresh_pending: Arc::new(AtomicBool::new(false)),
             diagnostics_tx,
             diagnostics_rx: Mutex::new(Some(diagnostics_rx)),
+            perf: std::sync::Arc::new(crate::handlers::helpers::perf::PerfStats::default()),
         }
     }
 

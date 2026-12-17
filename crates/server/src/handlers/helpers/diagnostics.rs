@@ -260,6 +260,15 @@ pub(crate) async fn send_lsp_diagnostics(
 /// diagnostics is still held, so the stamp and the diagnostics are from the
 /// same state snapshot. URIs with no known version (never opened in the
 /// editor, only indexed) keep `None` — unversioned, like before Fix 2.
+///
+/// **`version: null` semantics (R2-9A, round 2).** The `doc_versions`
+/// map only carries versions for documents opened via `textDocument/didOpen`
+/// (the client's LSP version). Files the server indexed or watched but the
+/// editor never opened get `None` — serialized as `version: null`. This is
+/// LSP-legal (version is optional on `publishDiagnostics`) but observable:
+/// a client tracking versions sees a null → versioned transition when the
+/// file is later opened in the editor. That is by design, not a bug — see
+/// ARCHITECTURE.md's protocol notes.
 pub(crate) fn stamp_doc_versions(
     inner: &crate::state::ServerStateInner,
     prebuilt: Vec<(Url, Vec<Diagnostic>)>,

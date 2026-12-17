@@ -352,8 +352,25 @@ export async function activate(context: vscode.ExtensionContext) {
             profileViewProvider?.refresh();
         }, 500);
     }
+    // Debounced Story Map refresh: a single external operation can fire
+    // several watcher events (rename = delete + create; a save = change +
+    // touch), and each used to fire an immediate `knot/graph` request —
+    // a request storm that could interleave with the server's own
+    // mid-batch rebuild of the same files. Coalescing to one request per
+    // burst keeps the map's data path one-response-per-change (the
+    // provider's stale-response guard handles the rest).
+    let storyMapRefreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    function debouncedStoryMapRefresh() {
+        if (storyMapRefreshDebounceTimer) {
+            clearTimeout(storyMapRefreshDebounceTimer);
+        }
+        storyMapRefreshDebounceTimer = setTimeout(() => {
+            storyMapRefreshDebounceTimer = null;
+            refreshStoryMap();
+        }, 250);
+    }
     function onTwFileChange() {
-        refreshStoryMap();
+        debouncedStoryMapRefresh();
         variableFlowProvider?.refresh();
         debouncedProfileRefresh();
     }

@@ -7,12 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## Unreleased
+## [2.1.0] — Full Release
 
-Story Map foundations: header metadata now lives in the language model, and
-reachability gets a manual escape hatch for variable-aliased navigation.
+Graduation from preview to the first full stable release of the Knot v2 line.
+Three waves ship together. **Story format versioning**: the SugarCube macro
+catalog is versioned end to end, and every user-facing feature is filtered
+through the story's pinned `format-version` from StoryData. **The Story Map
+becomes an editor**: passages can be created, renamed, deleted, moved
+between files, and bulk-edited straight from the graph, backed by a new
+passage-editing request family on the server. And an internal
+**performance and reliability pass** hardens the language server under the
+hood (keystroke latency, diagnostic publishing, CI and supply-chain gates).
 
 ### Added
+
+#### Story Map Editing (the graph becomes an editor)
+
+- **Create passages from the map** — `knot/createPassage` appends a new
+  passage to a twee file (StoryData's file by default, else the file with
+  the most passages) carrying the creation tags and the exact canvas
+  position, so the node appears where it was created. The file picker
+  offers existing files or a brand-new file, which is created atomically
+  together with the passage (one `WorkspaceEdit`: `CreateFile` + `Edit` —
+  no half-created files on failure). Entry points: double-click empty canvas,
+  "New passage here/at view center" context items, and clicking a
+  broken-link ghost node (prefilled with the missing name).
+- **Rename passages from the map** — `knot/renamePassage` mirrors the
+  editor's F2 rename cross-file (header + every link target), and also
+  rewrites manual `reachable` declarations naming the old passage.
+  In-canvas inline rename on the node label, F2, double-click label, and
+  the context-menu item all route through it.
+- **Delete passages from the map** — `knot/deletePassage` removes the
+  passage block (header + body), with Twine's optional "also remove links"
+  behavior (wikilink unwrapping only — macro links become broken links the
+  existing quickfixes handle). Multi-delete with confirmation lives in the
+  Inspector.
+- **Move passages between files** — `knot/movePassage` relocates a
+  passage's whole block (header, body, tags, position, group, color, size,
+  `reachable` — everything verbatim) from its current file to another
+  existing twee file in one atomic two-file `WorkspaceEdit`; links stay
+  valid because the name never changes. "Move to file…" on a node (or a
+  multi-selection — moves fan out into per-passage requests and report
+  how many moved / were already there) opens the target-file picker with
+  passage counts. Extracting passages into a brand-new file remains
+  planned (see PLANNED_FEATURES).
+- **Set the start passage from the map** — `knot/setStartPassage` performs
+  a surgical StoryData `start` rewrite (string-value replacement when the
+  key exists, insertion with matched indentation when it doesn't —
+  non-string values are refused rather than mangled).
+- **Bulk metadata editing** — `knot/bulkUpdateMetadata` applies one
+  three-state metadata patch (tags / color / group / size) to many passages
+  as a single atomic request with one refresh; multi-select drag, marquee
+  selection, "Group selected…" (G), and group rename/dissolve all route
+  through it.
+- **The Inspector panel** — a per-selection editor (multi-select aware):
+  tag chips with add/remove, color presets + custom color, node size, F2
+  rename, manual-link source display/removal, delete with confirm, and
+  bulk-apply variants of every field. Resizable; Esc closes.
+- **Find palette** — Twine-style fuzzy find (press `/`): passage names and
+  text, tag chips as filters; typing dims the canvas live through the same
+  filter pipeline, Enter navigates and pans.
+- **Right-click context menus everywhere** — per-passage (single and
+  multi-selection variants), group containers (rename / dissolve), ghost
+  nodes (create the missing passage), and the pane (create, find, view,
+  layout, minimap/legend/snap toggles).
+- **File navigator rail** — the workspace's twee/js/css files with passage
+  counts; clicking opens the file, the passage's owning file is
+  highlighted when selected.
+- **Reachability focus mode (local graph)** — "Focus reachable from here"
+  on any node hides everything not reachable within N hops downstream
+  (the player's journey from that passage, BFS over the rendered edges —
+  it composes with the Legend's edge-kind filters). A chip shows the root,
+  hop depth (adjustable with −/+, default 2) and the visible count; Esc or
+  the chip's × exits and restores the pre-focus viewport. Group boxes size
+  to their visible members while active.
+- **Auto-arrange (dagre)** — "Auto-arrange story" in the pane menu (and
+  "Auto-arrange selection" on a multi-selection) re-lays the passages
+  with the same dagre pass the initial layout uses, persists through the
+  normal position-update path (identical semantics to a drag), then fits
+  the view. Metadata passages stay in their own column.
+- **Snap-to-grid actually snaps drags** — the "Snap to grid" toggle
+  existed and drove arrow-key nudges, but was never wired into React
+  Flow's own drag path — drags now snap to the same 20px grid the
+  background dots draw.
+
+#### Story Map Foundations
 
 - **Manual reachability entries (`reachable` header metadata)** — static
   analysis can't see through variable-aliased navigation (`<<goto $next>>`,
@@ -41,71 +120,6 @@ reachability gets a manual escape hatch for variable-aliased navigation.
   instead of being re-derived from raw file text on every Story Map
   request. This also means the "open passage" navigation now jumps to the
   correct line for **closed** files, which previously always opened line 0.
-
-### Fixed
-
-- **StoryInterface highlighting while editing** — the incremental
-  single-passage re-parse (what runs on every keystroke inside a
-  passage) still skipped StoryInterface body tokens from when that mode
-  was excluded from token serving, while the full-document parse served
-  them. Each WithinPassage edit replaced the passage's token group with
-  header-only tokens, so the body highlighting flickered off until the
-  next full re-parse restored it. The incremental path now serves the
-  same tokens as the full parse.
-- **Unreachable-passage quickfixes now surface from the passage body**
-  — VS Code only includes diagnostics intersecting the cursor in the
-  code-action context, and the unreachable warning squiggles only the
-  passage name in the header, so with the cursor in the passage body —
-  where authors actually edit — no quickfix ever appeared. The server
-  now derives the passage containing the cursor itself and offers the
-  same fixes (add link / mark reachable) from anywhere in the passage,
-  respecting diagnostic severity suppression.
-- **StoryData positions from any file** — the Story Map position fallback
-  read the *first* open document's text, silently dropping StoryData
-  passage positions whenever StoryData lived in a different file. It now
-  extracts from every open document that actually contains a StoryData
-  passage.
-- **Metadata through incremental edits** — editing a passage (including
-  edits on the header line itself, like changing a position value) kept the
-  pre-edit header metadata forever; the incremental path now re-derives
-  it. Inserting or deleting lines inside one passage also shifts the
-  recorded header line numbers of every later passage in the document.
-- **Malformed metadata fields no longer hide their siblings** — the old
-  reader aborted on the first unparseable field (a bad `position` value
-  made `group`/`color`/`size` invisible); fields are now parsed
-  independently, and position/size accept string (`"100,200"`), object
-  (`{"x":..,"y":..}`), and array (`[100, 200]`) forms.
-
-### Changed
-
-- **Faster "save all positions"** — `knot/updatePositions` now groups
-  updates per file and scans each file once instead of rescanning the
-  whole file per passage (O(passages × lines) → O(lines)); drag-heavy
-  sessions with large stories stop paying a quadratic tax.
-
-### Documentation
-
-- **Docs accuracy pass** — every descriptive doc was re-audited against the
-  codebase and corrected to match actual functionality: the extension's
-  marketplace listing now points at the correct repository
-  (`github.com/StormByte0/Knot` — the old `stormbyte/knot` URL 404s), the
-  extension README's command table matches the 13 registered commands
-  (two documented commands never existed), and the root README, docs site,
-  and ARCHITECTURE.md now carry accurate feature lists, macro catalog
-  numbers (73-entry versioned union catalog), and version notes for
-  unreleased features. The 2.0.0 changelog entry was reconciled with what
-  actually shipped in the tag (see the corrected entry below).
-
----
-
-## [2.1.0] — Full Release
-
-Graduation from preview to the first full stable release of the Knot v2 line.
-The headline feature is **story format versioning**: the SugarCube macro
-catalog is now versioned end to end, and every user-facing feature is
-filtered through the story's pinned `format-version` from StoryData.
-
-### Added
 
 #### Story Format Versioning (SugarCube)
 - **Versioned macro catalog** — every entry now carries its lifecycle
@@ -159,6 +173,66 @@ filtered through the story's pinned `format-version` from StoryData.
   `htmlTag` / `htmlAttribute` / `htmlEntity` / `htmlDelimiter` /
   `htmlDirective` theme colors (present in both Knot Dark and Knot Light,
   and mapped to standard TextMate scopes for third-party themes).
+- **Legend: node-category visibility toggles** — the legend's "Passages"
+  section is now click-to-toggle like the edge kinds: hide whole
+  structural-noise categories (metadata, special, unreachable, ghost)
+  to declutter large stories; edges to hidden nodes go with them, and
+  the start passage is always immune. Composes with the edge-kind
+  chips, the search/tag filters, and reachability focus mode.
+- **Variable Tracking payload: subtree read/write flags** — every variable
+  in `knot/variableFlow` now carries `has_read_descendant` /
+  `has_write_descendant` (whether any access in the variable's whole
+  known subtree is a read/write), computed during the tree build and
+  available for subtree highlighting in the view.
+
+### Fixed
+
+#### Story Map & Parsing
+
+- **Story Map no longer blanks after operations outside the map** — a
+  `knot/graph` response that raced the server's own workspace rebuild
+  (rename/delete/reindex batches, startup indexing finishing after the
+  map had already loaded) could replace a populated canvas with a
+  partial or empty snapshot, and nothing re-pulled afterward. The
+  provider now (1) drops stale responses (a monotonic sequence — only
+  the newest issued refresh is applied), (2) refuses to blank a
+  populated map on a first empty answer and retries a few times before
+  accepting it (a genuinely empty workspace still clears the map),
+  (3) debounces the file-watcher refresh so one external operation is
+  one request instead of a burst, (4) re-pulls when indexing completes
+  regardless of the status-bar item, and (5) re-pulls after a manual
+  re-index.
+- **StoryInterface highlighting while editing** — the incremental
+  single-passage re-parse (what runs on every keystroke inside a
+  passage) still skipped StoryInterface body tokens from when that mode
+  was excluded from token serving, while the full-document parse served
+  them. Each WithinPassage edit replaced the passage's token group with
+  header-only tokens, so the body highlighting flickered off until the
+  next full re-parse restored it. The incremental path now serves the
+  same tokens as the full parse.
+- **Unreachable-passage quickfixes now surface from the passage body**
+  — VS Code only includes diagnostics intersecting the cursor in the
+  code-action context, and the unreachable warning squiggles only the
+  passage name in the header, so with the cursor in the passage body —
+  where authors actually edit — no quickfix ever appeared. The server
+  now derives the passage containing the cursor itself and offers the
+  same fixes (add link / mark reachable) from anywhere in the passage,
+  respecting diagnostic severity suppression.
+- **StoryData positions from any file** — the Story Map position fallback
+  read the *first* open document's text, silently dropping StoryData
+  passage positions whenever StoryData lived in a different file. It now
+  extracts from every open document that actually contains a StoryData
+  passage.
+- **Metadata through incremental edits** — editing a passage (including
+  edits on the header line itself, like changing a position value) kept the
+  pre-edit header metadata forever; the incremental path now re-derives
+  it. Inserting or deleting lines inside one passage also shifts the
+  recorded header line numbers of every later passage in the document.
+- **Malformed metadata fields no longer hide their siblings** — the old
+  reader aborted on the first unparseable field (a bad `position` value
+  made `group`/`color`/`size` invisible); fields are now parsed
+  independently, and position/size accept string (`"100,200"`), object
+  (`{"x":..,"y":..}`), and array (`[100, 200]`) forms.
 
 ### Fixed
 
@@ -177,6 +251,11 @@ filtered through the story's pinned `format-version` from StoryData.
   first-closer semantics.
 
 ### Changed
+
+- **Faster "save all positions"** — `knot/updatePositions` now groups
+  updates per file and scans each file once instead of rescanning the
+  whole file per passage (O(passages × lines) → O(lines)); drag-heavy
+  sessions with large stories stop paying a quadratic tax.
 - SugarCube version data is sourced from the official v2 docs per-macro
   History sections, the docs upgrade guides (≥2.37.0 … ≥2.8.0), release
   notes 2.31.0–2.37.3, and the 2.37.3 engine source itself.
@@ -190,6 +269,102 @@ filtered through the story's pinned `format-version` from StoryData.
   after 2.0.0. The marketplace now ships four platform binaries —
   win32-x64, darwin-arm64, linux-x64, linux-arm64. Intel Mac installs
   fall back to TextMate highlighting (no Rust language server binary).
+
+### Performance & Reliability
+
+*(internal — round 1 + 1.1 of the hardening pass)*
+
+- **Keystroke latency: ~24 ms → ~3.8 ms on the 500-passage bench (−84%)**
+  — the synchronous Phase-1 path no longer pays per-keystroke allocation
+  churn (token-group reuse, span re-use), and the asynchronous Phase-2
+  analysis runs as a single-flight versioned diagnostics worker: edits
+  during an in-flight analysis replace the pending run instead of queueing
+  redundant full-workspace passes. Diagnostics are stamped with the
+  document version they were computed from — stale results are dropped,
+  never published out of order.
+- **God-file splits** — `sugarcube/mod.rs` (~5.5k lines) and the server's
+  hover handler were split into focused modules (`completion.rs`,
+  `cursor_utils.rs`, `hover/` family, …) with `pub(super)` surfaces; the
+  split is compile-verified via CI on every push.
+- **Dead code excised** — three generations of position-finder leftovers,
+  the DebounceTimer corpse, and the hollowed `record_edit` are deleted
+  rather than `#[allow(dead_code)]`-parked.
+- **Toolchain pin + CI matrix (Fix 1 / Fix 4)** — `rust-toolchain.toml`
+  pins one exact Rust version (fmt + clippy + a floating-stable weekly
+  canary); CI runs lint, `cargo test --workspace`, and the extension chain
+  (eslint + tsc + webview build) as parallel jobs so a lint failure can
+  no longer hide test results. Supply-chain (cargo-audit + cargo-machete)
+  runs non-blocking pending policy review.
+- **`byte_offset_to_position` no longer panics on non-char-boundary
+  offsets (round 1.1)** — a snap-down clamp in both copies (server helper
+  + the formats test twin), plus a never-panics proptest feeding mid-UTF-8
+  offsets (CJK text, line starts, multi-byte tails). The proptest that
+  previously worked around the panic by snapping offsets itself now
+  exercises raw offsets.
+- **Delivery discipline** — source drops now ship as overlay +
+  `DELETIONS.txt` + apply scripts with a base-commit check, after the
+  round-1 zip's overlay path silently resurrected a file the patch path
+  had deleted (`error[E0761]`, see the round-2 plan's §0.3).
+
+*(round 2 — wave 0, 1 and 2 of the hardening plan)*
+
+- **Diagnostic publishing now sends only what changed (R2-1C)** — the
+  single-flight worker diffs each cycle's (version, diagnostics) per
+  document against what it last published and sends only changed
+  entries. During a typing burst every open document was re-published
+  verbatim on every cycle; now only the edited document's version bump
+  goes out. Version-stamped equality keeps the LSP ordering contract:
+  a changed version always republishes, even with identical content.
+- **Per-keystroke double logging consolidated (R2-5)** — the analysis
+  cycle paid both a `trace!` and a `debug!` event (the latter iterating
+  all documents to recompute counts the first already logged); one
+  `debug!` event with the O(1)-ish counts replaces both.
+- **Latency instrumentation (wave 0)** — fixed-bucket histograms now
+  record the Phase-1 write-lock wait per keystroke and the full worker
+  cycle duration, summarized periodically at `info` — so the next
+  performance decisions (scoped analysis, a rename fast path) are made
+  from measurements instead of extrapolations.
+- **Parser panic containment is now *tested* (DT2)** — a fault-injection
+  plugin whose `parse_mut` panics proves the `catch_unwind` containment
+  end to end: the server survives, the document degrades to an empty
+  snapshot plus a machine-recognizable `knot-panic` diagnostic. The
+  merge-side panic semantics were already covered; the containment
+  itself was previously "believed correct, not tested correct".
+- **Drift guards (R2-8)** — `cargo-udeps` joins the weekly canary
+  (nightly; complements cargo-machete), and a
+  `#[allow(dead_code)]` allowlist gate fails on any *new* allow outside
+  the (currently empty) baseline list — the round-1 excision stays
+  excised. Both start as warning-gates.
+- **Extension has tests (R2-7A)** — vitest suites on the pure-logic
+  layers (webview `buildElements` graph-construction pipeline, extension
+  header-parsing helpers) wired into the CI extension job; the
+  node-category legend toggles and their edge-dropping semantics are
+  pinned by tests.
+
+### Documentation
+
+- **Family contracts (R2-6A)** — the `hover/` and `sugarcube/` module
+  trees (the god-file splits) now document their `pub(super)` internal
+  API contract: family responsibility, cross-family call routing through
+  the family `mod.rs`, and intra-family privacy.
+- **`version: null` semantics documented (R2-9A)** — ARCHITECTURE.md's
+  new protocol note explains why never-opened files publish unversioned
+  diagnostics and what clients should expect across an `open`
+  transition; the stamping helper carries the same note.
+- **CONTRIBUTING.md** — process rules written down: helpers land wired or
+  land deleted, family-contract discipline, delivery-zip procedure
+  (E0761), and "performance claims need a number".
+
+- **Docs accuracy pass** — every descriptive doc was re-audited against the
+  codebase and corrected to match actual functionality: the extension's
+  marketplace listing now points at the correct repository
+  (`github.com/StormByte0/Knot` — the old `stormbyte/knot` URL 404s), the
+  extension README's command table matches the 13 registered commands
+  (two documented commands never existed), and the root README, docs site,
+  and ARCHITECTURE.md now carry accurate feature lists, macro catalog
+  numbers (73-entry versioned union catalog), and version notes for
+  unreleased features. The 2.0.0 changelog entry was reconciled with what
+  actually shipped in the tag (see the corrected entry below).
 
 ---
 
