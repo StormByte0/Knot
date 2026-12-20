@@ -53,13 +53,23 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
     // 4. Clear registries for this file before re-populating
     registry.remove_file(uri.as_ref());
 
-    // 5. Process each passage in order
-    let mut passages = Vec::new();
-    let mut all_token_groups = Vec::new();
-    let mut all_diagnostic_groups = Vec::new();
+    // 5. Process each passage in order.
+    // Cache custom macro names across passages and refresh only when a [script]
+    // or [widget] passage registers new macros; builtin macros are checked via
+    // static O(1) catalog lookup (`macros::find_macro`) with zero allocation.
+    let mut passages = Vec::with_capacity(classified.len());
+    let mut all_token_groups = Vec::with_capacity(classified.len());
+    let mut all_diagnostic_groups = Vec::with_capacity(classified.len());
+    let mut custom_names: std::collections::HashSet<String> =
+        registry.custom_macros().names().cloned().collect();
+    let mut cached_custom_len = registry.custom_macros().len();
 
     for cp in &classified {
         let mode = SugarCubePlugin::parse_mode_for(cp);
+        if registry.custom_macros().len() != cached_custom_len {
+            custom_names = registry.custom_macros().names().cloned().collect();
+            cached_custom_len = registry.custom_macros().len();
+        }
 
         // Compute where the body starts in the document (after header line + newline)
         let header_line_end = text[cp.header.header_start..]
@@ -98,26 +108,12 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
         if !matches!(mode, ParseMode::Stylesheet | ParseMode::Minimal) {
             let js_node_count = count_js_nodes(&passage_ast.nodes);
             pipeline_log::parse_phase2_enter(&cp.header.name, js_node_count);
-            // Build the set of all known macro names (builtin + custom) so
-            // the fallback in collect_macro_js_snippet doesn't send custom
-            // widget args to oxc.
-            let mut known_macro_names = registry
-                .custom_macro_names()
-                .into_iter()
-                .collect::<std::collections::HashSet<String>>();
-            for m in super::macros::builtin_macros() {
-                known_macro_names.insert(m.name.to_string());
-            }
             super::js::js_annotate::annotate_js(
                 &mut passage_ast,
                 &cp.body_text,
                 is_script_passage(cp),
-                // For Twee passages, SugarCube syntax ($var, keyword operators)
-                // is always allowed — even in [script] passages, authors can
-                // use $var references. The preprocessor handles the
-                // $var → State.variables.var substitution.
                 true,
-                &known_macro_names,
+                &custom_names,
             );
             let total_var_ops = count_total_var_ops(&passage_ast);
             pipeline_log::parse_phase2_exit(&cp.header.name, total_var_ops);
@@ -139,6 +135,13 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
             registry.functions().len(),
             registry.templates().len(),
         );
+
+        // If this [script] or [widget] passage registered new custom macros,
+        // refresh `custom_names` immediately so token & JS validation passes see them.
+        if registry.custom_macros().len() != cached_custom_len {
+            custom_names = registry.custom_macros().names().cloned().collect();
+            cached_custom_len = registry.custom_macros().len();
+        }
 
         // Build the Passage struct (passage-relative spans via body_offset_in_passage)
         let mut passage =
@@ -193,17 +196,8 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
                 body_offset_in_passage,
             ));
         } else if matches!(mode, ParseMode::Interface) {
-            // StoryInterface bodies are HTML-with-macros — the exact
-            // constructs the unified-AST token builder already emits for
-            // Normal passages (the htmlTag stratum: tag names, attribute
-            // names, `=`s, quoted values, entities, delimiters, plus any
-            // `<<macros>>` and `$vars` inside). The interface AST is fully
-            // built (parse + zoning + JS annotation all run above), so the
-            // only thing this arm ever lacked was serving the tokens —
-            // the old "token serving is a follow-up" hole left shell
-            // files like `01-shell.twee` completely unhighlighted.
-            let custom_names: std::collections::HashSet<String> =
-                registry.custom_macros().names().cloned().collect();
+            // StoryInterface bodies are HTML-with-macros — served through the
+            // same unified-AST semantic token builder as Normal passages.
             super::token_builder::build_semantic_tokens(
                 &passage_ast.nodes,
                 &mut passage_tokens,
@@ -213,9 +207,6 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
                 story_version,
             );
         } else {
-            // Collect custom macro names for Function token differentiation
-            let custom_names: std::collections::HashSet<String> =
-                registry.custom_macros().names().cloned().collect();
             super::token_builder::build_semantic_tokens(
                 &passage_ast.nodes,
                 &mut passage_tokens,
@@ -290,23 +281,10 @@ pub(super) fn parse_full(plugin: &mut SugarCubePlugin, uri: &Url, text: &str) ->
                 );
                 passage_diagnostics.extend(js_diagnostics);
             } else {
-                // Normal passages: validate inline <<script>>/<<set>>/<<run>> snippets.
-                //
-                // Build the set of all known macro names (builtin catalog +
-                // custom macros from the registry) so the fallback in
-                // `collect_js_snippets` doesn't send custom widget args
-                // (e.g. `<<statblock "Strength" $stats.strength>>`) to oxc.
-                let mut known_macro_names = registry
-                    .custom_macro_names()
-                    .into_iter()
-                    .collect::<std::collections::HashSet<String>>();
-                for m in super::macros::builtin_macros() {
-                    known_macro_names.insert(m.name.to_string());
-                }
                 let js_diagnostics = super::js_validate::validate_inline_js(
                     &passage_ast.nodes,
                     body_offset_in_passage,
-                    &known_macro_names,
+                    &custom_names,
                 );
                 passage_diagnostics.extend(js_diagnostics);
             }
@@ -508,24 +486,19 @@ pub fn parse_single(
         );
     }
 
+    // Snapshot custom macro names once (refreshed after Phase 3 only if this
+    // single passage itself altered custom macro registrations).
+    let mut custom_names: std::collections::HashSet<String> =
+        plugin.registry().custom_macros().names().cloned().collect();
+
     // Phase 2: JS annotation pass
     if !matches!(mode, ParseMode::Stylesheet | ParseMode::Minimal) {
-        let registry = plugin.registry();
-        let mut known_macro_names = registry
-            .custom_macro_names()
-            .into_iter()
-            .collect::<std::collections::HashSet<String>>();
-        for m in super::macros::builtin_macros() {
-            known_macro_names.insert(m.name.to_string());
-        }
         super::js::js_annotate::annotate_js(
             &mut passage_ast,
             body_text,
             mode == ParseMode::Script,
-            // Incremental re-parse of a single Twee passage — SugarCube syntax
-            // is always allowed.
             true,
-            &known_macro_names,
+            &custom_names,
         );
     }
 
@@ -637,6 +610,9 @@ pub fn parse_single(
             file_uri,
             body_offset_in_passage,
         );
+        if matches!(mode, ParseMode::Script | ParseMode::Widget) {
+            custom_names = registry.custom_macros().names().cloned().collect();
+        }
     }
 
     // ── Build semantic tokens (same per-passage logic as parse_full) ──
@@ -671,20 +647,6 @@ pub fn parse_single(
             body_offset_in_passage,
         );
     } else if matches!(mode, ParseMode::Interface) {
-        // StoryInterface bodies are HTML-with-macros — same builder as the
-        // Normal arm and as the full-parse path (parse_full's Interface
-        // arm). The interface AST is fully built above (parse + zoning +
-        // JS annotation all run), so the incremental path serves body
-        // tokens too. The old "token serving still a follow-up" stub here
-        // emitted header-only tokens, and since merge_incremental_tokens
-        // REPLACES the edited passage's token group wholesale, every
-        // WithinPassage keystroke wiped the StoryInterface body
-        // highlighting until the next full re-parse restored it — the
-        // exact "hiccups while editing" residue from when this mode was
-        // excluded from token serving.
-        let registry = plugin.registry();
-        let custom_names: std::collections::HashSet<String> =
-            registry.custom_macros().names().cloned().collect();
         super::token_builder::build_semantic_tokens(
             &passage_ast.nodes,
             &mut passage_tokens,
@@ -694,10 +656,6 @@ pub fn parse_single(
             plugin.effective_story_version(),
         );
     } else {
-        // Collect custom macro names for Function token differentiation
-        let registry = plugin.registry();
-        let custom_names: std::collections::HashSet<String> =
-            registry.custom_macros().names().cloned().collect();
         super::token_builder::build_semantic_tokens(
             &passage_ast.nodes,
             &mut passage_tokens,
@@ -763,19 +721,10 @@ pub fn parse_single(
             );
             passage_diagnostics.extend(js_diagnostics);
         } else {
-            let known_macro_names = {
-                let registry = plugin.registry();
-                let mut names: std::collections::HashSet<String> =
-                    registry.custom_macro_names().into_iter().collect();
-                for m in super::macros::builtin_macros() {
-                    names.insert(m.name.to_string());
-                }
-                names
-            };
             let js_diagnostics = super::js_validate::validate_inline_js(
                 &passage_ast.nodes,
                 body_offset_in_passage,
-                &known_macro_names,
+                &custom_names,
             );
             passage_diagnostics.extend(js_diagnostics);
         }

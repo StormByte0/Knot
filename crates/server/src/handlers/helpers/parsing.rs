@@ -796,7 +796,7 @@ mod tests {
         fn format(&self) -> StoryFormat {
             StoryFormat::SugarCube
         }
-        fn special_passages(&self) -> Vec<fmt_plugin::SpecialPassageDef> {
+        fn special_passages(&self) -> Vec<knot_core::passage::SpecialPassageDef> {
             Vec::new()
         }
         fn display_name(&self) -> &str {
@@ -837,17 +837,15 @@ mod tests {
 
         // If the containment fails, this test itself panics — that IS
         // the failure signal.
-        let (doc, result) = parse_with_format_plugin(
-            &mut registry,
-            &uri,
-            text,
-            StoryFormat::SugarCube,
-            0,
-        );
+        let (doc, result) =
+            parse_with_format_plugin(&mut registry, &uri, text, StoryFormat::SugarCube, 0);
 
         // Degraded document: no passages, but the text snapshot survives
         // so later re-parses can proceed from real content.
-        assert!(doc.passages.is_empty(), "panicked parse must not fabricate passages");
+        assert!(
+            doc.passages.is_empty(),
+            "panicked parse must not fabricate passages"
+        );
         let snapshotted_text: String = doc
             .snapshot
             .as_ref()
@@ -865,11 +863,11 @@ mod tests {
         assert_eq!(group.diagnostics.len(), 1);
         let diag = &group.diagnostics[0];
         assert_eq!(diag.code, "knot-panic");
-        assert_eq!(
-            diag.severity,
-            fmt_plugin::FormatDiagnosticSeverity::Error
-        );
+        assert_eq!(diag.severity, fmt_plugin::FormatDiagnosticSeverity::Error);
         assert!(diag.message.contains("fault injection: parser exploded"));
-        assert!(!result.is_complete, "degraded parse must not report completion");
+        assert!(
+            !result.is_complete,
+            "degraded parse must not report completion"
+        );
     }
 }

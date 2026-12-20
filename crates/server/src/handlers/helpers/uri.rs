@@ -71,46 +71,66 @@ pub(crate) fn is_uri_in_workspace(file_uri: &Url, workspace_root: &Url) -> bool 
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const TEST_ROOT: &str = "file:///C:/project/";
+    #[cfg(not(windows))]
+    const TEST_ROOT: &str = "file:///project/";
+
+    #[cfg(windows)]
+    const TEST_OTHER: &str = "file:///C:/other-project/";
+    #[cfg(not(windows))]
+    const TEST_OTHER: &str = "file:///other-project/";
+
     #[test]
     fn test_normalize_file_uri_idempotent() {
-        let uri = Url::parse("file:///home/user/project/story.tw").unwrap();
+        let uri = Url::parse(&format!("{TEST_ROOT}story.tw")).unwrap();
         let normalized = normalize_file_uri(&uri);
         assert_eq!(uri, normalized);
     }
 
     #[test]
     fn test_is_uri_in_workspace_self() {
-        let root = Url::parse("file:///project/").unwrap();
+        let root = Url::parse(TEST_ROOT).unwrap();
         // A file directly under the root
-        let f = Url::parse("file:///project/story.tw").unwrap();
+        let f = Url::parse(&format!("{TEST_ROOT}story.tw")).unwrap();
         assert!(is_uri_in_workspace(&f, &root));
     }
 
     #[test]
     fn test_is_uri_in_workspace_subdir() {
-        let root = Url::parse("file:///project/").unwrap();
-        let f = Url::parse("file:///project/subdir/other.tw").unwrap();
+        let root = Url::parse(TEST_ROOT).unwrap();
+        let f = Url::parse(&format!("{TEST_ROOT}subdir/other.tw")).unwrap();
         assert!(is_uri_in_workspace(&f, &root));
     }
 
     #[test]
     fn test_is_uri_in_workspace_outside() {
-        let root = Url::parse("file:///project/").unwrap();
-        let f = Url::parse("file:///other-project/reference.tw").unwrap();
+        let root = Url::parse(TEST_ROOT).unwrap();
+        let f = Url::parse(&format!("{TEST_OTHER}reference.tw")).unwrap();
         assert!(!is_uri_in_workspace(&f, &root));
     }
 
     #[test]
     fn test_is_uri_in_workspace_sibling_dir() {
-        let root = Url::parse("file:///home/user/myproject/").unwrap();
+        #[cfg(windows)]
+        let (root_s, file_s) = (
+            "file:///C:/home/user/myproject/",
+            "file:///C:/home/user/otherproject/x.tw",
+        );
+        #[cfg(not(windows))]
+        let (root_s, file_s) = (
+            "file:///home/user/myproject/",
+            "file:///home/user/otherproject/x.tw",
+        );
+        let root = Url::parse(root_s).unwrap();
         // A file in /home/user/otherproject/ — same parent, different project
-        let f = Url::parse("file:///home/user/otherproject/x.tw").unwrap();
+        let f = Url::parse(file_s).unwrap();
         assert!(!is_uri_in_workspace(&f, &root));
     }
 
     #[test]
     fn test_is_uri_in_workspace_non_file_scheme() {
-        let root = Url::parse("file:///project/").unwrap();
+        let root = Url::parse(TEST_ROOT).unwrap();
         let f = Url::parse("untitled://Untitled-1").unwrap();
         assert!(!is_uri_in_workspace(&f, &root));
     }

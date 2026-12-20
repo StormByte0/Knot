@@ -2,7 +2,9 @@
 
 This document describes how Knot is structured, what each component does, and
 how the pieces fit together. It is written for developers and curious users
-who want to understand the system under the hood.
+who want to understand the system under the hood. For historical refactoring
+postmortems, synchronization invariants (`Fix 2`/`Fix 3`), and upstream
+SugarCube parser compatibility pins, see [ENGINEERING_HISTORY.md](ENGINEERING_HISTORY.md).
 
 ---
 

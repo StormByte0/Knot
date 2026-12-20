@@ -172,6 +172,33 @@ pub enum EdgeType {
     Manual,
 }
 
+impl EdgeType {
+    /// Lowercase wire-protocol identifier matching Story Map edge type names.
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Navigation => "navigation",
+            Self::Jump => "jump",
+            Self::Upstream => "upstream",
+            Self::Include => "include",
+            Self::Broken => "broken",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+/// Borrowed graph node topology snapshot for zero-copy Story Map exports.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphTopologyNode<'a> {
+    pub name: &'a str,
+    pub file_uri: &'a str,
+    pub out_degree: u32,
+    pub in_degree: u32,
+    pub is_special: bool,
+    pub is_metadata: bool,
+    pub is_placeholder: bool,
+}
+
 /// Edge data representing a link between passages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PassageEdge {
@@ -821,25 +848,82 @@ impl PassageGraph {
         }
     }
 
+    /// Export borrowed node topology, edges, and SCC game loops in one pass without
+    /// requiring callers to pre-build intermediate `HashMap<String, _>` tables.
+    pub fn export_topology_and_loops<F>(
+        &self,
+        has_mutation_fn: F,
+    ) -> (
+        Vec<GraphTopologyNode<'_>>,
+        Vec<GraphEdgeExport>,
+        Vec<GameLoopExport>,
+    )
+    where
+        F: Fn(&str) -> bool,
+    {
+        let nodes = self
+            .graph
+            .node_indices()
+            .map(|idx| {
+                let node = &self.graph[idx];
+                let out_degree = self
+                    .graph
+                    .edges_directed(idx, petgraph::Direction::Outgoing)
+                    .count() as u32;
+                let in_degree = self
+                    .graph
+                    .edges_directed(idx, petgraph::Direction::Incoming)
+                    .count() as u32;
+                GraphTopologyNode {
+                    name: node.name.as_str(),
+                    file_uri: node.file_uri.as_str(),
+                    out_degree,
+                    in_degree,
+                    is_special: node.is_special,
+                    is_metadata: node.is_metadata,
+                    is_placeholder: node.is_placeholder,
+                }
+            })
+            .collect();
+
+        let edges = self
+            .graph
+            .edge_references()
+            .map(|e| {
+                let source = &self.graph[e.source()];
+                let target = &self.graph[e.target()];
+                GraphEdgeExport {
+                    source: source.name.clone(),
+                    target: target.name.clone(),
+                    edge_type: e.weight().edge_type,
+                    display_text: e.weight().display_text.clone(),
+                }
+            })
+            .collect();
+
+        let game_loops = self.detect_game_loops_with(has_mutation_fn);
+        (nodes, edges, game_loops)
+    }
+
     /// Detect game loops (strongly connected components) and return them
     /// as `GameLoopExport` instances for the graph export.
-    ///
-    /// All non-trivial SCCs (size > 1 or self-loops) are reported as game
-    /// loops with `has_mutation` indicating whether the cycle contains
-    /// persistent variable writes. The client can use this to distinguish
-    /// game loops with mutation (normal interaction patterns) from those
-    /// without (potential infinite loops) visually.
     fn detect_game_loops_for_export(
         &self,
         var_writes: &std::collections::HashMap<String, Vec<String>>,
     ) -> Vec<GameLoopExport> {
+        self.detect_game_loops_with(|name| var_writes.get(name).is_some_and(|w| !w.is_empty()))
+    }
+
+    fn detect_game_loops_with<F>(&self, has_mutation_fn: F) -> Vec<GameLoopExport>
+    where
+        F: Fn(&str) -> bool,
+    {
         let sccs = tarjan_scc(&self.graph);
         let mut game_loops = Vec::new();
 
         for scc in &sccs {
             // Only interested in non-trivial SCCs (size > 1, or self-loops)
             if scc.len() < 2 {
-                // Check for self-loop
                 if let Some(&idx) = scc.first()
                     && self
                         .graph
@@ -847,37 +931,20 @@ impl PassageGraph {
                         .any(|e| e.target() == idx)
                 {
                     let node = &self.graph[idx];
-                    let has_mutation = var_writes
-                        .get(&node.name)
-                        .map(|writes| !writes.is_empty())
-                        .unwrap_or(false);
-
                     game_loops.push(GameLoopExport {
                         members: vec![node.name.clone()],
                         header: Some(node.name.clone()),
-                        has_mutation,
+                        has_mutation: has_mutation_fn(&node.name),
                     });
                 }
                 continue;
             }
 
-            // Multi-node cycle: check for persistent variable writes
             let members: Vec<String> = scc
                 .iter()
                 .map(|&idx| self.graph[idx].name.clone())
                 .collect();
-            let has_mutation = members.iter().any(|name| {
-                var_writes
-                    .get(name)
-                    .map(|writes| !writes.is_empty())
-                    .unwrap_or(false)
-            });
-
-            // Simple header detection: the node with the highest in-degree
-            // within the SCC is the most likely loop header (dominance
-            // approximation). A proper dominance analysis would require
-            // an iterative dominator tree algorithm, but in-degree
-            // within the SCC is a good heuristic.
+            let has_mutation = members.iter().any(|name| has_mutation_fn(name));
             let header = self.identify_loop_header(scc);
 
             game_loops.push(GameLoopExport {

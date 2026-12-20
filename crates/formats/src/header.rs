@@ -479,15 +479,67 @@ pub fn apply_header_metadata(passage: &mut Passage, header: &TweeHeader) {
     passage.line = header.line;
 }
 
+/// Split Twee source text into `(TweeHeader, body_text)` pairs in a single `O(N)` pass.
+///
+/// Each `body_text` slice starts immediately after its header line's trailing
+/// newline (`\r\n` or `\n`) and ends at the start of the next `::` header line
+/// (or end of file). Any text appearing before the first `::` header is ignored.
+pub fn split_passages(text: &str) -> Vec<(TweeHeader, &str)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    // (line_idx, line_start, line_end_without_crlf, body_start_after_newline)
+    let mut header_spans: Vec<(u32, usize, usize, usize)> = Vec::new();
+
+    let mut pos = 0usize;
+    let mut line_idx = 0u32;
+    while pos < len {
+        let line_start = pos;
+        let rel_nl = bytes[pos..].iter().position(|&b| b == b'\n');
+        let (line_raw_end, next_pos) = match rel_nl {
+            Some(off) => (pos + off, pos + off + 1),
+            None => (len, len),
+        };
+        let line_end = if line_raw_end > line_start && bytes[line_raw_end - 1] == b'\r' {
+            line_raw_end - 1
+        } else {
+            line_raw_end
+        };
+
+        if line_end - line_start >= 2 && bytes[line_start] == b':' && bytes[line_start + 1] == b':'
+        {
+            header_spans.push((line_idx, line_start, line_end, next_pos));
+        }
+
+        if rel_nl.is_some() {
+            line_idx += 1;
+        }
+        pos = next_pos;
+    }
+
+    let mut results = Vec::with_capacity(header_spans.len());
+    for (i, &(hdr_line, line_start, line_end, body_start)) in header_spans.iter().enumerate() {
+        let header_line = &text[line_start..line_end];
+        if let Some(mut hdr) = parse_twee_header(header_line, line_start) {
+            hdr.line = hdr_line;
+            let body_end = if i + 1 < header_spans.len() {
+                header_spans[i + 1].1
+            } else {
+                len
+            };
+            let body_text = text.get(body_start..body_end).unwrap_or("");
+            results.push((hdr, body_text));
+        }
+    }
+
+    results
+}
+
 /// Compute the 0-based line index for each `(start, _end)` header span.
 ///
 /// Single O(text) pass: the line index of a header is the number of
 /// `\n` bytes before its start offset. `spans` must be sorted by start
-/// offset (all splitters produce them in document order).
-///
-/// Used by the tokenizer-based splitters (SugarCube, Harlowe) that walk
-/// with logos and don't track line numbers while scanning; the
-/// `text.lines()`-based splitters count lines inline instead.
+/// offset. Retained as a public utility; [`split_passages`] tracks line
+/// numbers inline during its single pass.
 pub fn header_line_indices(text: &str, spans: &[(usize, usize)]) -> Vec<u32> {
     let mut lines = Vec::with_capacity(spans.len());
     let mut line = 0u32;

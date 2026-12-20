@@ -32,6 +32,9 @@ pub struct KnotGraphResponse {
     pub game_loops: Vec<KnotGameLoop>,
     /// Optional layout hint for the webview renderer.
     pub layout: Option<String>,
+    /// Twine 2 `"tag-colors"` map extracted from StoryData JSON.
+    #[serde(default)]
+    pub tag_colors: std::collections::HashMap<String, String>,
 }
 
 /// A single passage node in the exported graph.
@@ -966,6 +969,12 @@ pub struct KnotBulkUpdateMetadataParams {
     /// Replace the whole tag list on every listed passage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Add these tags to every listed passage (ignored when `tags` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_tags: Option<Vec<String>>,
+    /// Remove these tags from every listed passage (ignored when `tags` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_tags: Option<Vec<String>>,
 }
 
 /// Response: `knot/bulkUpdateMetadata`
@@ -1008,6 +1017,16 @@ pub struct KnotCreatePassageParams {
     /// must stay inside the workspace root and end in `.twee`/`.tw`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_file: Option<bool>,
+    /// Optional initial color metadata for the created passage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Optional initial group metadata for the created passage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional source passage name: when set, appends `[[name]]` to the end
+    /// of that passage in the same atomic WorkspaceEdit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_from: Option<String>,
 }
 
 /// Response: `knot/createPassage`
@@ -1056,6 +1075,151 @@ pub struct KnotMovePassageResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     /// Error message when `success` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// knot/movePassages — atomic batch relocation (existing or new file)
+// ---------------------------------------------------------------------------
+
+/// Request: `knot/movePassages` — atomically move 1..N passage blocks to an
+/// existing `.twee`/`.tw` file or extract them into a brand-new file.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotMovePassagesParams {
+    /// The URI of the workspace root.
+    pub workspace_uri: String,
+    /// The passages to relocate (duplicates ignored, order preserved).
+    pub passage_names: Vec<String>,
+    /// Target file URI (existing, or new when `create_file` is true).
+    pub target_file: String,
+    /// Create `target_file` atomically if it does not exist yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_file: Option<bool>,
+}
+
+/// Response: `knot/movePassages`
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotMovePassagesResponse {
+    /// Whether the move succeeded with zero errors.
+    pub success: bool,
+    /// Number of passages moved.
+    pub moved_count: u32,
+    /// Number of passages skipped (already in the target file).
+    pub skipped_count: u32,
+    /// The target file URI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Per-passage or edit errors.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// knot/duplicatePassage — clone a passage block with a new name
+// ---------------------------------------------------------------------------
+
+/// Request: `knot/duplicatePassage` — clone a passage header and body to the
+/// same file (or `target_file`) under a new unique name.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotDuplicatePassageParams {
+    /// The URI of the workspace root.
+    pub workspace_uri: String,
+    /// Source passage name to clone.
+    pub source_name: String,
+    /// New unique passage name.
+    pub new_name: String,
+    /// Optional target file URI (defaults to the source passage's file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file: Option<String>,
+    /// Optional canvas position (defaults to source position + (40, 40)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<KnotPosition2D>,
+}
+
+/// Response: `knot/duplicatePassage`
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotDuplicatePassageResponse {
+    /// Whether duplication succeeded.
+    pub success: bool,
+    /// Target file URI on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 0-based header line of the new passage on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Error message on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// knot/sortFilePassages — reorder passage blocks within a single .twee file
+// ---------------------------------------------------------------------------
+
+/// Request: `knot/sortFilePassages` — reorder passages inside one `.twee`/`.tw`
+/// file while optionally pinning StoryTitle, StoryData, and special passages.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotSortFilePassagesParams {
+    /// The URI of the workspace root.
+    pub workspace_uri: String,
+    /// The `.twee`/`.tw` file URI to sort.
+    pub file_uri: String,
+    /// Sort mode: `"alpha"`, `"position"`, or `"group"`.
+    pub mode: String,
+    /// Keep StoryTitle, StoryData, and special passages pinned at top (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_special: Option<bool>,
+}
+
+/// Response: `knot/sortFilePassages`
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotSortFilePassagesResponse {
+    /// Whether sorting succeeded.
+    pub success: bool,
+    /// Total passages rewritten.
+    pub passage_count: u32,
+    /// Error message on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// knot/updateStorySettings — edit StoryTitle and StoryData fields
+// ---------------------------------------------------------------------------
+
+/// Request: `knot/updateStorySettings` — edit StoryTitle and StoryData JSON
+/// properties (`start`, `format`, `format-version`, `ifid`, `tag-colors`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotUpdateStorySettingsParams {
+    /// The URI of the workspace root.
+    pub workspace_uri: String,
+    /// New StoryTitle body text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_title: Option<String>,
+    /// New StoryData `start` passage name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_passage: Option<String>,
+    /// New StoryData `format` name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// New StoryData `format-version` string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_version: Option<String>,
+    /// New StoryData `ifid` string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifid: Option<String>,
+    /// Replace StoryData `tag-colors` object (empty map removes the key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_colors: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Response: `knot/updateStorySettings`
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KnotUpdateStorySettingsResponse {
+    /// Whether the settings update succeeded.
+    pub success: bool,
+    /// Error message on failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

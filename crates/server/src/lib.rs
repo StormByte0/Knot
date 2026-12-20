@@ -47,6 +47,16 @@ impl KnotServer {
             .custom_method("knot/deletePassage", ServerState::knot_delete_passage)
             .custom_method("knot/renamePassage", ServerState::knot_rename_passage)
             .custom_method("knot/movePassage", ServerState::knot_move_passage)
+            .custom_method("knot/movePassages", ServerState::knot_move_passages)
+            .custom_method("knot/duplicatePassage", ServerState::knot_duplicate_passage)
+            .custom_method(
+                "knot/sortFilePassages",
+                ServerState::knot_sort_file_passages,
+            )
+            .custom_method(
+                "knot/updateStorySettings",
+                ServerState::knot_update_story_settings,
+            )
             .custom_method("knot/setStartPassage", ServerState::knot_set_start_passage)
             .custom_method("knot/clientReady", ServerState::knot_client_ready)
             .custom_method(

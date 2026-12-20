@@ -4,7 +4,7 @@
 //! syntax with hooks and changers.
 //!
 //! **Implementation:** Full production-quality parser with:
-//! - Byte-offset-based passage splitting (logos lexer)
+//! - Byte-offset-based passage splitting (`crate::header::split_passages`)
 //! - Hook syntax parsing: named hooks, changer attachment, hook references,
 //!   collapsing whitespace markup
 //! - Variable tracking via `(set:)`, `(put:)`, `(move:)`, `(unpack:)` and
@@ -30,25 +30,6 @@ use crate::plugin::{
     SemanticTokenType,
 };
 use crate::types::BodyRequirement;
-
-// ---------------------------------------------------------------------------
-// Logos lexer — passage boundary detection
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, logos::Logos)]
-enum TweeToken {
-    /// A passage header line: `:: Name [tags]`
-    #[regex(r"::[^\n]*", allow_greedy = true)]
-    PassageHeader,
-
-    /// Any other line of text (body content).
-    #[regex(r"[^\n]+", allow_greedy = true)]
-    TextLine,
-
-    /// A newline.
-    #[token("\n")]
-    Newline,
-}
 
 // ---------------------------------------------------------------------------
 // Regex statics
@@ -129,69 +110,10 @@ impl HarlowePlugin {
     // Pass 1: Split source into passage headers + bodies
     // -----------------------------------------------------------------------
 
-    /// Parse passage headers from the full source text using a logos-based
-    /// lexer for byte-offset accuracy.
-    ///
-    /// Returns a list of `(TweeHeader, body_text)` pairs. The body text is
-    /// the raw text between the end of this header line and the start of the
-    /// next header (or end of file).
+    /// Parse passage headers and body slices via the unified header splitter.
+    #[inline]
     fn split_passages<'a>(&self, text: &'a str) -> Vec<(TweeHeader, &'a str)> {
-        let mut lex = logos::Lexer::new(text);
-        let mut header_spans: Vec<(usize, usize)> = Vec::new();
-
-        while let Some(tok) = lex.next() {
-            match tok {
-                Ok(TweeToken::PassageHeader) => {
-                    let span = lex.span();
-                    header_spans.push((span.start, span.end));
-                }
-                Ok(TweeToken::TextLine | TweeToken::Newline) => {}
-                Err(_) => {
-                    // Skip invalid tokens — fault-tolerant.
-                }
-            }
-        }
-
-        let mut results: Vec<(TweeHeader, &'a str)> = Vec::new();
-
-        // Compute the 0-based line index of every header in one pass (the
-        // logos walk doesn't track lines). Headers are in document order.
-        let header_lines = header::header_line_indices(text, &header_spans);
-
-        for (i, &(header_start, header_end)) in header_spans.iter().enumerate() {
-            let mut header_line = &text[header_start..header_end];
-            // The Logos regex `::[^\n]*` includes trailing \r on CRLF files.
-            // Strip it so that parse_twee_header() receives clean content and
-            // body_offset calculation is correct.
-            let trailing_cr = header_line.ends_with('\r');
-            if trailing_cr {
-                header_line = &header_line[..header_line.len() - 1];
-            }
-            let adjusted_header_end = if trailing_cr {
-                header_end - 1
-            } else {
-                header_end
-            };
-            let mut parsed = header::parse_twee_header(header_line, header_start);
-            if let Some(hdr) = parsed.as_mut() {
-                hdr.line = header_lines[i];
-            }
-
-            // Body starts after the header line (skip trailing newline).
-            let body_start = adjusted_header_end;
-            let body_end = if i + 1 < header_spans.len() {
-                header_spans[i + 1].0
-            } else {
-                text.len()
-            };
-            let body_text = text.get(body_start..body_end).unwrap_or("");
-
-            if let Some(hdr) = parsed {
-                results.push((hdr, body_text));
-            }
-        }
-
-        results
+        header::split_passages(text)
     }
 
     // -----------------------------------------------------------------------

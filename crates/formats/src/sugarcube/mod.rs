@@ -1,78 +1,21 @@
-//! SugarCube 2.x Format Plugin — Rewrite (ver_3)
+//! SugarCube 2.x Format Plugin.
 //!
-//! This module is being rewritten from scratch. The old implementation had
-//! ~2500 lines of regex spaghetti spread across vars/, links/, validation/,
-//! macro_scan/, workspace/, comments/, and passage_tree/. This rewrite replaces
-//! all of that with a single recursive descent parser that handles SugarCube's
-//! delimiter-based syntax natively.
-//!
-//! ## Architecture
+//! Recursive-descent parser + Oxc JS annotation + unified registry pipeline
+//! (see `ENGINEERING_HISTORY.md` §2 for the `ver_3` architecture and family contract):
 //!
 //! ```text
-//! Source Text
-//!     |
-//!     v
-//! lexer::split_passages()     ← Passage boundary detection (kept from old code)
-//!     |
-//!     v
-//! classifier::classify_all()  ← Two-pass: detect + classify (tags-first per Twee 3)
-//!     |
-//!     v
-//! classifier::sort_for_processing() ← Define-before-use ordering
-//!     |
-//!     v
-//! [per-passage dispatch]       ← Each category gets the right parser mode
-//!     |
-//!     |--> Script:         oxc parse → warm registries
-//!     |--> Widget:         SC parser (Widget mode) → warm widget registry
-//!     |--> Normal/Special: SC parser (Normal mode)
-//!     |--> Stylesheet:     skip
-//!     |--> StoryData:      minimal
-//!     |
-//!     v
-//! ParseResult { passages, token_groups, diagnostics }
+//! Source Text → header::split_passages → classifier::classify_all
+//!   → classifier::sort_for_processing ([script] → [widget] → specials → normal)
+//!   → ParseResult { passages, token_groups, diagnostic_groups }
 //! ```
 //!
-//! ## Classification Priority (Twee 3 spec: tags override names)
+//! ## Family Contract
 //!
-//! 1. Core name-matched (StoryTitle, StoryData, Start)
-//! 2. Core tag-matched ([script], [stylesheet])
-//! 3. Format tag-matched ([init], [widget])
-//! 4. Format name-matched (StoryInit, PassageHeader, etc.)
-//! 5. Normal passages (with or without custom tags)
-//!
-//! ## Processing Order (define-before-use)
-//!
-//! 1. [script] passages → oxc → populate variable/macro registries
-//! 2. [widget] passages → SugarCube parser → populate widget registry
-//! 3. Named specials → SugarCube parser (registries now warm)
-//! 4. Normal passages → SugarCube parser (can query all registries)
-//! 5. Stylesheets/StoryData → skip or minimal processing
-//!
-//! ## Family contract (R2-6A, round 2)
-//!
-//! The `sugarcube/` tree was split out of this module's god-file
-//! (round-1 Fix 5b, PR-6): `parser/`, `macros/`, `registries/`, `graph/`,
-//! `js/`, `css/`, `lsp/`, and the sibling files that remained here. That
-//! split made ~30 items `pub(super)`/`pub(crate)` — a de-facto internal
-//! API that nothing currently pins. The contract, enforced socially here
-//! and (later) mechanically by an export-set gate:
-//!
-//! - **Responsibility.** This module owns SugarCube *format semantics*:
-//!   the parse pipeline above, the format-plugin entry points
-//!   (`parse_mut`, completions, hover, diagnostics, variable tracking),
-//!   and the dispatch into the sub-families. It must stay free of
-//!   server-side concerns (LSP wire types, handler state).
-//! - **Cross-family surface.** Sub-families may only reach each other
-//!   through the items this module re-exports or the `pub(crate)`
-//!   entries listed in each family's own header. If a sibling needs one
-//!   more function from another family, the call goes through this
-//!   module (or the family's mod.rs) — adding the re-export is the
-//!   reviewable act; reaching around it regrows the god-file coupling
-//!   the split removed.
-//! - **Intra-family privacy.** Helpers inside one family stay private to
-//!   it. `pub(super)` on a family member means "my parent dispatches
-//!   this", nothing broader.
+//! - `sugarcube/mod.rs` owns SugarCube format semantics and `FormatPlugin`
+//!   dispatch, remaining free of LSP wire types.
+//! - Cross-family calls (`parser/`, `macros/`, `registries/`, `graph/`, `js/`,
+//!   `css/`, `lsp/`) route through re-exports here or each family's `mod.rs`;
+//!   intra-family helpers remain private or `pub(super)`.
 
 // Subdirectory modules (new organization)
 pub mod css;

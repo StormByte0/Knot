@@ -35,7 +35,8 @@ pub(crate) async fn initialize(
               -> crate::handlers::sync::VersionedDiagnostics {
             let start = std::time::Instant::now();
             let out = crate::handlers::sync::did_change_phase2(inner, uri);
-            perf.worker_cycle.record_us(start.elapsed().as_micros() as u64);
+            perf.worker_cycle
+                .record_us(start.elapsed().as_micros() as u64);
             out
         };
         tokio::spawn(crate::handlers::sync::run_diagnostics_worker(

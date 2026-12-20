@@ -124,66 +124,10 @@ impl ChapbookPlugin {
     // Pass 1: Split source into passage headers + bodies
     // -----------------------------------------------------------------------
 
-    /// Parse passage headers from the full source text using byte-offset tracking.
+    /// Parse passage headers and body slices via the unified header splitter.
+    #[inline]
     fn split_passages<'a>(&self, text: &'a str) -> Vec<(TweeHeader, &'a str)> {
-        let mut results: Vec<(TweeHeader, &str)> = Vec::new();
-        let mut header_spans: Vec<(u32, usize, usize)> = Vec::new();
-        let mut byte_offset = 0;
-
-        // Collect header line positions with accurate byte offsets.
-        for (line_idx, line) in text.lines().enumerate() {
-            let line_start = byte_offset;
-            let line_end = line_start + line.len();
-
-            if header::is_header_line(line) {
-                header_spans.push((line_idx as u32, line_start, line_end));
-            }
-
-            // Detect actual newline length: CRLF is 2 bytes, LF is 1 byte.
-            // Rust's str::lines() strips both \n and \r\n, so we must check
-            // the raw text to know which one was present.
-            let newline_len = if text.get(line_end..line_end + 2) == Some("\r\n") {
-                2
-            } else if line_end < text.len() {
-                1
-            } else {
-                0
-            };
-            byte_offset = line_end + newline_len;
-        }
-
-        // Build passage bodies from header spans.
-        for (i, &(header_line_idx, header_start, header_end)) in header_spans.iter().enumerate() {
-            let header_line = &text[header_start..header_end];
-            let mut parsed = header::parse_twee_header(header_line, header_start);
-            if let Some(hdr) = parsed.as_mut() {
-                hdr.line = header_line_idx;
-            }
-
-            // Body starts after the header line's newline (CRLF = 2, LF = 1).
-            let newline_len = if text.get(header_end..header_end + 2) == Some("\r\n") {
-                2
-            } else if header_end < text.len() {
-                1
-            } else {
-                0
-            };
-            let body_start = header_end + newline_len;
-            let body_end = if i + 1 < header_spans.len() {
-                header_spans[i + 1].1
-            } else {
-                text.len()
-            };
-            let body_text = text
-                .get(body_start.min(text.len())..body_end.min(text.len()))
-                .unwrap_or("");
-
-            if let Some(hdr) = parsed {
-                results.push((hdr, body_text));
-            }
-        }
-
-        results
+        header::split_passages(text)
     }
 
     // -----------------------------------------------------------------------

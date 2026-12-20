@@ -68,10 +68,12 @@ impl LatencyHistogram {
         // max: CAS loop (rare on the way up).
         let mut observed_max = self.max_us.load(Ordering::Relaxed);
         while us > observed_max {
-            match self
-                .max_us
-                .compare_exchange_weak(observed_max, us, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.max_us.compare_exchange_weak(
+                observed_max,
+                us,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => break,
                 Err(actual) => observed_max = actual,
             }
@@ -79,9 +81,8 @@ impl LatencyHistogram {
 
         // Periodic summary: every 1024 samples, on the sample that lands
         // exactly on the multiple (any one task; races just skip a line).
-        if (prev_total + 1) % 1024 == 0 {
-            let mean_us = self.sum_us.load(Ordering::Relaxed) as f64
-                / (prev_total + 1) as f64;
+        if (prev_total + 1).is_multiple_of(1024) {
+            let mean_us = self.sum_us.load(Ordering::Relaxed) as f64 / (prev_total + 1) as f64;
             let counts: Vec<u64> = self
                 .buckets
                 .iter()

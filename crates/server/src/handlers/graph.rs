@@ -79,75 +79,27 @@ impl ServerState {
             inner.workspace.graph.passage_count()
         );
 
-        // ── Collect Story Map metadata from the Passage model ────────────
-        //
-        // Everything below (tags, line numbers, positions, groups, colors,
-        // sizes) is parsed ONCE by the format plugins' full-document parse
-        // (header::apply_header_metadata) and carried on each Passage. The
-        // export used to rescan every open document's raw text on every
-        // request — this reads the model instead, so it also works for
-        // CLOSED files (which used to get line 0) and never fights the
-        // parser over what the header metadata means.
-        let mut passage_tags: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut passage_lines: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::new();
-        let mut passage_positions: std::collections::HashMap<String, (f64, f64)> =
-            std::collections::HashMap::new();
-        let mut passage_groups: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut passage_colors: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut passage_sizes: std::collections::HashMap<String, (f64, f64)> =
-            std::collections::HashMap::new();
-        let mut passage_manual_links: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut passage_excerpts: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
+        // Single borrowed lookup index over parsed Passage models, plus
+        // fill-only StoryData position/tag-color fallbacks for Twine 2 archives.
+        let mut passages_by_name: HashMap<&str, &knot_core::Passage> =
+            HashMap::with_capacity(passage_count);
+        let mut storydata_positions: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut tag_colors: HashMap<String, String> = HashMap::new();
 
         for doc in inner.workspace.documents() {
+            let mut has_storydata = false;
             for passage in &doc.passages {
-                let name = passage.name.clone();
-                passage_tags.insert(name.clone(), passage.tags.clone());
-                passage_lines.insert(name.clone(), passage.line);
-                passage_excerpts.insert(name.clone(), passage.excerpt(EXCERPT_MAX_CHARS));
-                if let Some(pos) = passage.position {
-                    passage_positions.insert(name.clone(), pos);
+                if passage.name == "StoryData" {
+                    has_storydata = true;
                 }
-                if let Some(group) = passage.group.clone() {
-                    passage_groups.insert(name.clone(), group);
-                }
-                if let Some(color) = passage.color.clone() {
-                    passage_colors.insert(name.clone(), color);
-                }
-                if let Some(size) = passage.size {
-                    passage_sizes.insert(name.clone(), size);
-                }
-                if let Some(source) = passage.manual_link_source() {
-                    passage_manual_links.insert(name.clone(), source.to_string());
-                }
+                passages_by_name.insert(passage.name.as_str(), passage);
+            }
+            if has_storydata && let Some(text) = inner.open_documents.get(&doc.uri) {
+                helpers::extract_positions_from_storydata(text, &mut storydata_positions);
+                helpers::extract_tag_colors_from_storydata(text, &mut tag_colors);
             }
         }
 
-        // StoryData fallback: Twine 2 HTML archives can carry per-passage
-        // positions inside the StoryData JSON body. Positions run against
-        // EVERY open document that actually contains a StoryData passage —
-        // the old code only looked at the FIRST open document, silently
-        // dropping the data when StoryData lived in a different file.
-        // FILL-ONLY: header positions (what updatePositions writes when a
-        // node is dragged) take precedence — StoryData merely backfills
-        // passages that lack header metadata.
-        for doc in inner.workspace.documents() {
-            if doc.passages.iter().any(|p| p.name == "StoryData")
-                && let Some(text) = inner.open_documents.get(&doc.uri)
-            {
-                helpers::extract_positions_from_storydata(text, &mut passage_positions);
-            }
-        }
-
-        // Determine unreachable passages. Reachability runs from the start
-        // passage through every edge kind — including the manual `reachable`
-        // metadata links, which the graph carries as `Manual` edges.
         let start_passage = inner
             .workspace
             .metadata
@@ -155,96 +107,86 @@ impl ServerState {
             .map(|m| m.start_passage.as_str())
             .unwrap_or("Start");
         let unreachable_diags = inner.workspace.detect_unreachable_passages();
-        let unreachable_set: std::collections::HashSet<String> = unreachable_diags
+        let unreachable_set: std::collections::HashSet<&str> = unreachable_diags
             .iter()
-            .map(|d| d.passage_name.clone())
+            .map(|d| d.passage_name.as_str())
             .collect();
-        // Passages declaring a manual `reachable` link (rendered with an
-        // entry marker; the link itself is a `manual` graph edge).
-        let manual_entries: std::collections::HashSet<String> =
-            passage_manual_links.keys().cloned().collect();
 
-        // Collect variable write/read summaries per passage for the graph export.
-        let mut var_writes: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut var_reads: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
+        let (topo_nodes, export_edges, export_loops) =
+            inner.workspace.graph.export_topology_and_loops(|name| {
+                passages_by_name
+                    .get(name)
+                    .is_some_and(|p| p.persistent_variable_inits().next().is_some())
+            });
 
-        for doc in inner.workspace.documents() {
-            for passage in &doc.passages {
-                let writes: Vec<String> = passage
-                    .persistent_variable_inits()
-                    .map(|v| v.name.clone())
-                    .collect();
-                let reads: Vec<String> = passage
-                    .persistent_variable_reads()
-                    .map(|v| v.name.clone())
-                    .collect();
-                if !writes.is_empty() {
-                    var_writes.insert(passage.name.clone(), writes);
-                }
-                if !reads.is_empty() {
-                    var_reads.insert(passage.name.clone(), reads);
-                }
-            }
-        }
-
-        let export = inner.workspace.graph.export_graph_with_metadata_and_vars(
-            &passage_tags,
-            &unreachable_set,
-            &passage_positions,
-            &var_writes,
-            &var_reads,
-            &passage_groups,
-            &passage_colors,
-        );
-
-        let nodes: Vec<KnotGraphNode> = export
-            .nodes
+        let nodes: Vec<KnotGraphNode> = topo_nodes
             .into_iter()
             .map(|n| {
-                let size = passage_sizes.get(&n.label);
+                let passage = passages_by_name.get(n.name).copied();
+                let pos = passage
+                    .and_then(|p| p.position)
+                    .or_else(|| storydata_positions.get(n.name).copied());
+                let size = passage.and_then(|p| p.size);
+                let manual_link_source = passage
+                    .and_then(|p| p.manual_link_source())
+                    .map(str::to_string);
+                let is_entry = manual_link_source.is_some();
+                let var_writes = passage
+                    .map(|p| {
+                        p.persistent_variable_inits()
+                            .map(|v| v.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let var_reads = passage
+                    .map(|p| {
+                        p.persistent_variable_reads()
+                            .map(|v| v.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 KnotGraphNode {
-                    id: n.id,
-                    label: n.label.clone(),
-                    file: n.file.clone(),
-                    line: passage_lines.get(&n.label).copied().unwrap_or(0),
-                    tags: n.tags,
+                    id: n.name.to_string(),
+                    label: n.name.to_string(),
+                    file: n.file_uri.to_string(),
+                    line: passage.map_or(0, |p| p.line),
+                    tags: passage.map(|p| p.tags.clone()).unwrap_or_default(),
                     out_degree: n.out_degree,
                     in_degree: n.in_degree,
                     is_special: n.is_special,
                     is_metadata: n.is_metadata,
-                    is_unreachable: n.is_unreachable,
-                    is_start: n.label == start_passage,
+                    is_unreachable: unreachable_set.contains(n.name),
+                    is_start: n.name == start_passage,
                     is_placeholder: n.is_placeholder,
-                    is_entry: manual_entries.contains(&n.label),
-                    manual_link_source: passage_manual_links.get(&n.label).cloned(),
-                    position_x: n.position.map(|(x, _)| x),
-                    position_y: n.position.map(|(_, y)| y),
-                    group: n.group,
-                    color: n.color,
-                    size_w: size.map(|(w, _)| *w),
-                    size_h: size.map(|(_, h)| *h),
-                    var_writes: n.var_writes,
-                    var_reads: n.var_reads,
-                    excerpt: passage_excerpts.get(&n.label).cloned().unwrap_or_default(),
+                    is_entry,
+                    manual_link_source,
+                    position_x: pos.map(|(x, _)| x),
+                    position_y: pos.map(|(_, y)| y),
+                    group: passage.and_then(|p| p.group.clone()),
+                    color: passage.and_then(|p| p.color.clone()),
+                    size_w: size.map(|(w, _)| w),
+                    size_h: size.map(|(_, h)| h),
+                    var_writes,
+                    var_reads,
+                    excerpt: passage
+                        .map(|p| p.excerpt(EXCERPT_MAX_CHARS))
+                        .unwrap_or_default(),
                 }
             })
             .collect();
 
-        let edges: Vec<KnotGraphEdge> = export
-            .edges
+        let edges: Vec<KnotGraphEdge> = export_edges
             .into_iter()
             .map(|e| KnotGraphEdge {
                 source: e.source,
                 target: e.target,
-                edge_type: format!("{:?}", e.edge_type).to_lowercase(),
+                edge_type: e.edge_type.as_str().to_string(),
                 display_text: e.display_text,
             })
             .collect();
 
-        let game_loops: Vec<KnotGameLoop> = export
-            .game_loops
+        let game_loops: Vec<KnotGameLoop> = export_loops
             .into_iter()
             .map(|gl| KnotGameLoop {
                 members: gl.members,
@@ -258,6 +200,7 @@ impl ServerState {
             edges,
             game_loops,
             layout: Some("dagre".to_string()),
+            tag_colors,
         })
     }
 

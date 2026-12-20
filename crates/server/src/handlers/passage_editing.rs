@@ -236,6 +236,17 @@ impl ServerState {
                 }
             }
         }
+        if let Some(add_tags) = params.add_tags.as_deref() {
+            for tag in add_tags {
+                if let Err(e) = helpers::validate_tag(tag) {
+                    return Ok(KnotBulkUpdateMetadataResponse {
+                        success: false,
+                        updated_count: 0,
+                        errors: vec![e],
+                    });
+                }
+            }
+        }
 
         // Resolve each passage to its file, then group by file.
         let mut updates_by_file: HashMap<Url, Vec<String>> = HashMap::new();
@@ -279,6 +290,25 @@ impl ServerState {
                     continue;
                 }
 
+                let computed_tags: Option<Vec<String>> = if params.tags.is_none()
+                    && (params.add_tags.is_some() || params.remove_tags.is_some())
+                {
+                    let mut tags = helpers::extract_tags_from_header(line);
+                    if let Some(remove) = params.remove_tags.as_deref() {
+                        tags.retain(|t| !remove.iter().any(|r| r == t));
+                    }
+                    if let Some(add) = params.add_tags.as_deref() {
+                        for t in add {
+                            if !tags.iter().any(|e| e == t) {
+                                tags.push(t.clone());
+                            }
+                        }
+                    }
+                    Some(tags)
+                } else {
+                    None
+                };
+
                 let edits = helpers::HeaderEdits {
                     position: None,
                     group: params.group.as_ref().map(|g| g.as_deref()),
@@ -288,7 +318,7 @@ impl ServerState {
                         .as_ref()
                         .map(|s| s.as_ref().map(|v| (v.width, v.height))),
                     reachable: None,
-                    tags: params.tags.as_deref(),
+                    tags: params.tags.as_deref().or(computed_tags.as_deref()),
                 };
                 match helpers::update_passage_header(line, edits) {
                     Ok(new_line) => {
@@ -533,14 +563,16 @@ impl ServerState {
         {
             header.push_str(&format!(" [{}]", tags.join(" ")));
         }
-        if let Some(pos) = params.position.as_ref() {
+        if params.position.is_some() || params.color.is_some() || params.group.is_some() {
             let edits = helpers::HeaderEdits {
-                position: Some((pos.x, pos.y)),
+                position: params.position.as_ref().map(|pos| (pos.x, pos.y)),
+                color: params.color.as_deref().map(Some),
+                group: params.group.as_deref().map(Some),
                 ..Default::default()
             };
-            // Can't fail on a line we just built with no tags/JSON.
-            if let Ok(with_pos) = helpers::update_passage_header(&header, edits) {
-                header = with_pos;
+            // Can't fail on a line we just built with validated tags.
+            if let Ok(with_meta) = helpers::update_passage_header(&header, edits) {
+                header = with_meta;
             }
         }
 
@@ -567,6 +599,58 @@ impl ServerState {
             new_text,
         };
 
+        // ── Optional auto-link from an existing passage ────────────────
+        let link_edit: Option<(Url, LspTextEdit)> = if let Some(ref src_name) = params.link_from {
+            if let Some(src_uri) = inner.workspace.find_passage_file_uri(src_name) {
+                let src_text = if let Some(t) = inner.open_documents.get(&src_uri).cloned() {
+                    Some(t)
+                } else if let Ok(path) = src_uri.to_file_path()
+                    && let Ok(t) = std::fs::read_to_string(&path)
+                {
+                    Some(t)
+                } else {
+                    None
+                };
+                src_text.and_then(|st| {
+                    let (src_header, src_end) = find_passage_block_range(&st, src_name)?;
+                    let lines: Vec<&str> = st.lines().collect();
+                    let mut target_line = src_header as usize;
+                    for (idx, l) in lines
+                        .iter()
+                        .enumerate()
+                        .take(src_end as usize)
+                        .skip(src_header as usize)
+                    {
+                        if !l.trim().is_empty() {
+                            target_line = idx;
+                        }
+                    }
+                    let line_len = lines
+                        .get(target_line)
+                        .map(|l| helpers::utf16_len(l))
+                        .unwrap_or(0);
+                    let edit = LspTextEdit {
+                        range: lsp_types::Range {
+                            start: lsp_types::Position {
+                                line: target_line as u32,
+                                character: line_len,
+                            },
+                            end: lsp_types::Position {
+                                line: target_line as u32,
+                                character: line_len,
+                            },
+                        },
+                        new_text: format!("\n[[{}]]", params.name),
+                    };
+                    Some((src_uri, edit))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         drop(inner);
 
         // New-file creation goes through `document_changes` so the file is
@@ -579,30 +663,45 @@ impl ServerState {
                 CreateFile, CreateFileOptions, DocumentChangeOperation, DocumentChanges,
                 OptionalVersionedTextDocumentIdentifier, ResourceOp, TextDocumentEdit,
             };
+            let mut ops = vec![
+                DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
+                    uri: file_uri.clone(),
+                    options: Some(CreateFileOptions {
+                        overwrite: Some(false),
+                        ignore_if_exists: Some(true),
+                    }),
+                    annotation_id: None,
+                })),
+                DocumentChangeOperation::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: file_uri.clone(),
+                        version: None,
+                    },
+                    edits: vec![lsp_types::OneOf::Left(insert_edit)],
+                }),
+            ];
+            if let Some((src_uri, edit)) = link_edit {
+                ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: src_uri,
+                        version: None,
+                    },
+                    edits: vec![lsp_types::OneOf::Left(edit)],
+                }));
+            }
             WorkspaceEdit {
                 changes: None,
-                document_changes: Some(DocumentChanges::Operations(vec![
-                    DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
-                        uri: file_uri.clone(),
-                        options: Some(CreateFileOptions {
-                            overwrite: Some(false),
-                            ignore_if_exists: Some(true),
-                        }),
-                        annotation_id: None,
-                    })),
-                    DocumentChangeOperation::Edit(TextDocumentEdit {
-                        text_document: OptionalVersionedTextDocumentIdentifier {
-                            uri: file_uri.clone(),
-                            version: None,
-                        },
-                        edits: vec![lsp_types::OneOf::Left(insert_edit)],
-                    }),
-                ])),
+                document_changes: Some(DocumentChanges::Operations(ops)),
                 change_annotations: None,
             }
         } else {
-            let changes: HashMap<Url, Vec<LspTextEdit>> =
+            let mut changes: HashMap<Url, Vec<LspTextEdit>> =
                 HashMap::from([(file_uri.clone(), vec![insert_edit])]);
+            if let Some((src_uri, edit)) = link_edit {
+                let entry = changes.entry(src_uri).or_default();
+                entry.push(edit);
+                entry.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+            }
             WorkspaceEdit {
                 changes: Some(changes),
                 document_changes: None,
@@ -790,9 +889,7 @@ impl ServerState {
             .skip(header_line as usize)
             .take((end_line - header_line) as usize)
             .collect();
-        while block_lines.len() > 1
-            && block_lines.last().is_some_and(|l| l.trim().is_empty())
-        {
+        while block_lines.len() > 1 && block_lines.last().is_some_and(|l| l.trim().is_empty()) {
             block_lines.pop();
         }
         let block_text = block_lines.join("\n");
@@ -1337,6 +1434,1021 @@ impl ServerState {
             error: None,
         })
     }
+
+    // -----------------------------------------------------------------------
+    // knot/movePassages — atomic batch relocation (existing or new file)
+    // -----------------------------------------------------------------------
+
+    /// `knot/movePassages` — move 1..N passage blocks atomically into an
+    /// existing `.twee`/`.tw` file or extract them into a brand-new file.
+    pub async fn knot_move_passages(
+        &self,
+        params: KnotMovePassagesParams,
+    ) -> Result<KnotMovePassagesResponse, tower_lsp::jsonrpc::Error> {
+        let inner = self.inner.write().await;
+
+        if params.passage_names.is_empty() {
+            return Ok(KnotMovePassagesResponse {
+                success: false,
+                moved_count: 0,
+                skipped_count: 0,
+                file: None,
+                errors: vec!["No passages listed for move".to_string()],
+            });
+        }
+
+        let Ok(target_uri) = params.target_file.parse::<Url>() else {
+            return Ok(KnotMovePassagesResponse {
+                success: false,
+                moved_count: 0,
+                skipped_count: 0,
+                file: None,
+                errors: vec![format!("Invalid target file URI: {}", params.target_file)],
+            });
+        };
+
+        let (target_text, needs_create) = if let Some(t) =
+            inner.open_documents.get(&target_uri).cloned()
+        {
+            (t, false)
+        } else if let Ok(path) = target_uri.to_file_path()
+            && path.exists()
+            && let Ok(t) = std::fs::read_to_string(&path)
+        {
+            (t, false)
+        } else if params.create_file.unwrap_or(false) {
+            let root = inner.workspace.root_uri.to_file_path().ok();
+            let target_path = target_uri.to_file_path().ok();
+            let (Some(root), Some(target)) = (root, target_path) else {
+                return Ok(KnotMovePassagesResponse {
+                    success: false,
+                    moved_count: 0,
+                    skipped_count: 0,
+                    file: None,
+                    errors: vec!["Cannot create a file outside the workspace".to_string()],
+                });
+            };
+            let ext_ok = target
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("twee") || e.eq_ignore_ascii_case("tw"));
+            if !ext_ok {
+                return Ok(KnotMovePassagesResponse {
+                    success: false,
+                    moved_count: 0,
+                    skipped_count: 0,
+                    file: None,
+                    errors: vec!["New file must end in '.twee' or '.tw'".to_string()],
+                });
+            }
+            if !target.starts_with(&root) {
+                return Ok(KnotMovePassagesResponse {
+                    success: false,
+                    moved_count: 0,
+                    skipped_count: 0,
+                    file: None,
+                    errors: vec!["New file must be inside the workspace root".to_string()],
+                });
+            }
+            (String::new(), true)
+        } else {
+            return Ok(KnotMovePassagesResponse {
+                success: false,
+                moved_count: 0,
+                skipped_count: 0,
+                file: None,
+                errors: vec![format!("Target file not found: {}", params.target_file)],
+            });
+        };
+
+        // Read source file texts once per unique file.
+        let mut text_cache: HashMap<Url, String> = HashMap::new();
+        let mut deletions_by_file: HashMap<Url, Vec<(u32, u32)>> = HashMap::new();
+        let mut extracted_blocks: Vec<String> = Vec::new();
+        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
+        let mut skipped_count: u32 = 0;
+
+        for name in &params.passage_names {
+            if !seen_names.insert(name.clone()) {
+                continue;
+            }
+            let Some(source_uri) = inner.workspace.find_passage_file_uri(name) else {
+                errors.push(format!("Passage '{}' not found in workspace", name));
+                continue;
+            };
+            if source_uri == target_uri {
+                skipped_count += 1;
+                continue;
+            }
+            if !text_cache.contains_key(&source_uri) {
+                let text = if let Some(t) = inner.open_documents.get(&source_uri).cloned() {
+                    Some(t)
+                } else if let Ok(path) = source_uri.to_file_path()
+                    && let Ok(t) = std::fs::read_to_string(&path)
+                {
+                    Some(t)
+                } else {
+                    None
+                };
+                if let Some(t) = text {
+                    text_cache.insert(source_uri.clone(), t);
+                } else {
+                    errors.push(format!(
+                        "File text not available for passage '{}' ({})",
+                        name, source_uri
+                    ));
+                    continue;
+                }
+            }
+            let src_text = &text_cache[&source_uri];
+            let Some((header_line, end_line)) = find_passage_block_range(src_text, name) else {
+                errors.push(format!(
+                    "Could not find header line for passage '{}' in {}",
+                    name, source_uri
+                ));
+                continue;
+            };
+            let block = extract_trimmed_block(src_text, header_line, end_line);
+            extracted_blocks.push(block);
+            deletions_by_file
+                .entry(source_uri)
+                .or_default()
+                .push((header_line, end_line));
+        }
+
+        let moved_count = extracted_blocks.len() as u32;
+        if moved_count == 0 {
+            return Ok(KnotMovePassagesResponse {
+                success: errors.is_empty(),
+                moved_count: 0,
+                skipped_count,
+                file: Some(target_uri.to_string()),
+                errors,
+            });
+        }
+
+        let joined = extracted_blocks.join("\n\n");
+        let target_line_count = target_text.lines().count() as u32;
+        let (insert_line, new_text): (u32, String) = if target_text.trim().is_empty() {
+            (0u32, format!("{}\n", joined))
+        } else {
+            (target_line_count, format!("\n{}\n", joined))
+        };
+
+        let mut changes: HashMap<Url, Vec<LspTextEdit>> = HashMap::new();
+        for (src_uri, ranges) in deletions_by_file {
+            let merged = merge_adjacent_deletions(ranges);
+            let edits = merged
+                .into_iter()
+                .map(|(start, end)| LspTextEdit {
+                    range: lsp_types::Range {
+                        start: lsp_types::Position {
+                            line: start,
+                            character: 0,
+                        },
+                        end: lsp_types::Position {
+                            line: end,
+                            character: 0,
+                        },
+                    },
+                    new_text: String::new(),
+                })
+                .collect();
+            changes.insert(src_uri, edits);
+        }
+
+        let append_edit = LspTextEdit {
+            range: lsp_types::Range {
+                start: lsp_types::Position {
+                    line: insert_line,
+                    character: 0,
+                },
+                end: lsp_types::Position {
+                    line: insert_line,
+                    character: 0,
+                },
+            },
+            new_text,
+        };
+
+        drop(inner);
+
+        let workspace_edit = if needs_create {
+            use lsp_types::{
+                CreateFile, CreateFileOptions, DocumentChangeOperation, DocumentChanges,
+                OptionalVersionedTextDocumentIdentifier, ResourceOp, TextDocumentEdit,
+            };
+            let mut ops = vec![DocumentChangeOperation::Op(ResourceOp::Create(
+                CreateFile {
+                    uri: target_uri.clone(),
+                    options: Some(CreateFileOptions {
+                        overwrite: Some(false),
+                        ignore_if_exists: Some(true),
+                    }),
+                    annotation_id: None,
+                },
+            ))];
+            ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
+                text_document: OptionalVersionedTextDocumentIdentifier {
+                    uri: target_uri.clone(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(append_edit)],
+            }));
+            for (src_uri, edits) in changes {
+                ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: src_uri,
+                        version: None,
+                    },
+                    edits: edits.into_iter().map(lsp_types::OneOf::Left).collect(),
+                }));
+            }
+            WorkspaceEdit {
+                changes: None,
+                document_changes: Some(DocumentChanges::Operations(ops)),
+                change_annotations: None,
+            }
+        } else {
+            changes
+                .entry(target_uri.clone())
+                .or_default()
+                .push(append_edit);
+            WorkspaceEdit {
+                changes: Some(changes),
+                document_changes: None,
+                change_annotations: None,
+            }
+        };
+
+        if let Err(e) = self.client.apply_edit(workspace_edit).await {
+            tracing::error!("knot/movePassages: failed to apply edit: {}", e);
+            return Ok(KnotMovePassagesResponse {
+                success: false,
+                moved_count: 0,
+                skipped_count,
+                file: None,
+                errors: vec![format!("Failed to apply workspace edit: {}", e)],
+            });
+        }
+
+        tracing::info!(
+            "knot/movePassages: moved {} passage(s) (skipped {}) to {}{}",
+            moved_count,
+            skipped_count,
+            target_uri,
+            if needs_create { " (new file)" } else { "" }
+        );
+
+        Ok(KnotMovePassagesResponse {
+            success: errors.is_empty(),
+            moved_count,
+            skipped_count,
+            file: Some(target_uri.to_string()),
+            errors,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // knot/duplicatePassage — clone header + body under a new name
+    // -----------------------------------------------------------------------
+
+    /// `knot/duplicatePassage` — duplicate a passage block into the same file
+    /// (or `target_file`) with a new name and offset canvas position.
+    pub async fn knot_duplicate_passage(
+        &self,
+        params: KnotDuplicatePassageParams,
+    ) -> Result<KnotDuplicatePassageResponse, tower_lsp::jsonrpc::Error> {
+        let inner = self.inner.write().await;
+
+        if let Err(e) = helpers::validate_passage_name(&params.new_name) {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(e),
+            });
+        }
+        if inner
+            .workspace
+            .find_passage_file_uri(&params.new_name)
+            .is_some()
+        {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "A passage named '{}' already exists in the workspace",
+                    params.new_name
+                )),
+            });
+        }
+
+        let Some((src_doc, src_passage)) = inner.workspace.find_passage(&params.source_name) else {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("Passage '{}' not found", params.source_name)),
+            });
+        };
+        let source_uri = src_doc.uri.clone();
+        let default_pos = src_passage.position.map(|(x, y)| (x + 40.0, y + 40.0));
+
+        let Some(source_text) = inner.open_documents.get(&source_uri).cloned() else {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("File text not available for '{}'", source_uri)),
+            });
+        };
+        let Some((header_line, end_line)) =
+            find_passage_block_range(&source_text, &params.source_name)
+        else {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!(
+                    "Could not find header line for '{}'",
+                    params.source_name
+                )),
+            });
+        };
+
+        let target_uri = match params.target_file.as_deref() {
+            Some(raw) => match raw.parse::<Url>() {
+                Ok(u) => u,
+                Err(_) => {
+                    return Ok(KnotDuplicatePassageResponse {
+                        success: false,
+                        file: None,
+                        line: None,
+                        error: Some(format!("Invalid target file URI: {}", raw)),
+                    });
+                }
+            },
+            None => source_uri.clone(),
+        };
+
+        let target_text = if target_uri == source_uri {
+            source_text.clone()
+        } else if let Some(t) = inner.open_documents.get(&target_uri).cloned() {
+            t
+        } else if let Ok(path) = target_uri.to_file_path()
+            && path.exists()
+            && let Ok(t) = std::fs::read_to_string(&path)
+        {
+            t
+        } else {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("Target file not found: {}", target_uri)),
+            });
+        };
+
+        let block = extract_trimmed_block(&source_text, header_line, end_line);
+        let mut lines: Vec<String> = block.lines().map(|l| l.to_string()).collect();
+        if lines.is_empty() {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some("Source passage block is empty".to_string()),
+            });
+        }
+
+        let mut new_header = match helpers::rewrite_header_name(&lines[0], &params.new_name) {
+            Ok(h) => h,
+            Err(e) => {
+                return Ok(KnotDuplicatePassageResponse {
+                    success: false,
+                    file: None,
+                    line: None,
+                    error: Some(e),
+                });
+            }
+        };
+        let target_pos = params.position.as_ref().map(|p| (p.x, p.y)).or(default_pos);
+        if let Some(pos) = target_pos {
+            let edits = helpers::HeaderEdits {
+                position: Some(pos),
+                ..Default::default()
+            };
+            if let Ok(updated) = helpers::update_passage_header(&new_header, edits) {
+                new_header = updated;
+            }
+        }
+        lines[0] = new_header;
+        let duplicated_text = lines.join("\n");
+
+        let target_line_count = target_text.lines().count() as u32;
+        let (insert_line, new_text, new_header_line) = if target_text.trim().is_empty() {
+            (0u32, format!("{}\n", duplicated_text), 0u32)
+        } else if target_text.ends_with('\n') {
+            (
+                target_line_count,
+                format!("\n{}\n", duplicated_text),
+                target_line_count + 1,
+            )
+        } else {
+            (
+                target_line_count,
+                format!("\n{}\n", duplicated_text),
+                target_line_count,
+            )
+        };
+
+        let changes = HashMap::from([(
+            target_uri.clone(),
+            vec![LspTextEdit {
+                range: lsp_types::Range {
+                    start: lsp_types::Position {
+                        line: insert_line,
+                        character: 0,
+                    },
+                    end: lsp_types::Position {
+                        line: insert_line,
+                        character: 0,
+                    },
+                },
+                new_text,
+            }],
+        )]);
+
+        drop(inner);
+
+        let workspace_edit = WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        };
+        if let Err(e) = self.client.apply_edit(workspace_edit).await {
+            return Ok(KnotDuplicatePassageResponse {
+                success: false,
+                file: None,
+                line: None,
+                error: Some(format!("Failed to apply workspace edit: {}", e)),
+            });
+        }
+
+        Ok(KnotDuplicatePassageResponse {
+            success: true,
+            file: Some(target_uri.to_string()),
+            line: Some(new_header_line),
+            error: None,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // knot/sortFilePassages — reorder passage blocks within a single file
+    // -----------------------------------------------------------------------
+
+    /// `knot/sortFilePassages` — sort passage blocks inside a single
+    /// `.twee`/`.tw` file by `"alpha"`, `"position"`, or `"group"`.
+    pub async fn knot_sort_file_passages(
+        &self,
+        params: KnotSortFilePassagesParams,
+    ) -> Result<KnotSortFilePassagesResponse, tower_lsp::jsonrpc::Error> {
+        let inner = self.inner.write().await;
+
+        let Ok(file_uri) = params.file_uri.parse::<Url>() else {
+            return Ok(KnotSortFilePassagesResponse {
+                success: false,
+                passage_count: 0,
+                error: Some(format!("Invalid file URI: {}", params.file_uri)),
+            });
+        };
+
+        let raw_text = if let Some(t) = inner.open_documents.get(&file_uri).cloned() {
+            t
+        } else if let Ok(path) = file_uri.to_file_path()
+            && let Ok(t) = std::fs::read_to_string(&path)
+        {
+            t
+        } else {
+            return Ok(KnotSortFilePassagesResponse {
+                success: false,
+                passage_count: 0,
+                error: Some(format!("File text not available for '{}'", file_uri)),
+            });
+        };
+
+        let mut meta_by_name: HashMap<String, SortPassageMeta> = HashMap::new();
+        if let Some(doc) = inner.workspace.get_document(&file_uri) {
+            for p in &doc.passages {
+                meta_by_name.insert(
+                    p.name.clone(),
+                    SortPassageMeta {
+                        is_special_or_meta: p.is_metadata() || p.is_special,
+                        position: p.position,
+                        group: p.group.clone(),
+                    },
+                );
+            }
+        }
+
+        let pin_special = params.pin_special.unwrap_or(true);
+        let (sorted_text, passage_count) =
+            sort_twee_file_text(&raw_text, &meta_by_name, &params.mode, pin_special);
+
+        if sorted_text == raw_text {
+            return Ok(KnotSortFilePassagesResponse {
+                success: true,
+                passage_count,
+                error: None,
+            });
+        }
+
+        let full_range = helpers::byte_range_to_lsp_range(&raw_text, &(0..raw_text.len()));
+        let changes = HashMap::from([(
+            file_uri,
+            vec![LspTextEdit {
+                range: full_range,
+                new_text: sorted_text,
+            }],
+        )]);
+
+        drop(inner);
+
+        let workspace_edit = WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        };
+        if let Err(e) = self.client.apply_edit(workspace_edit).await {
+            return Ok(KnotSortFilePassagesResponse {
+                success: false,
+                passage_count: 0,
+                error: Some(format!("Failed to apply workspace edit: {}", e)),
+            });
+        }
+
+        Ok(KnotSortFilePassagesResponse {
+            success: true,
+            passage_count,
+            error: None,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // knot/updateStorySettings — StoryTitle & StoryData editor
+    // -----------------------------------------------------------------------
+
+    /// `knot/updateStorySettings` — edit StoryTitle and StoryData fields
+    /// (`start`, `format`, `format-version`, `ifid`, `tag-colors`).
+    pub async fn knot_update_story_settings(
+        &self,
+        params: KnotUpdateStorySettingsParams,
+    ) -> Result<KnotUpdateStorySettingsResponse, tower_lsp::jsonrpc::Error> {
+        let inner = self.inner.write().await;
+
+        if let Some(ref start) = params.start_passage
+            && inner.workspace.find_passage(start).is_none()
+        {
+            return Ok(KnotUpdateStorySettingsResponse {
+                success: false,
+                error: Some(format!("Start passage '{}' not found in workspace", start)),
+            });
+        }
+
+        let Some((sd_doc, _)) = inner.workspace.find_passage("StoryData") else {
+            return Ok(KnotUpdateStorySettingsResponse {
+                success: false,
+                error: Some("No StoryData passage found in the workspace".to_string()),
+            });
+        };
+        let sd_uri = sd_doc.uri.clone();
+        let Some(sd_text) = inner.open_documents.get(&sd_uri).cloned() else {
+            return Ok(KnotUpdateStorySettingsResponse {
+                success: false,
+                error: Some(format!(
+                    "File text not available for StoryData ({})",
+                    sd_uri
+                )),
+            });
+        };
+
+        let mut changes: HashMap<Url, Vec<LspTextEdit>> = HashMap::new();
+
+        // Update StoryData JSON body if any StoryData field is present.
+        let has_sd_change = params.start_passage.is_some()
+            || params.format.is_some()
+            || params.format_version.is_some()
+            || params.ifid.is_some()
+            || params.tag_colors.is_some();
+
+        if has_sd_change {
+            match compute_storydata_settings_edit(&sd_text, &params) {
+                Ok((byte_range, new_body)) => {
+                    let range = helpers::byte_range_to_lsp_range(&sd_text, &byte_range);
+                    changes
+                        .entry(sd_uri.clone())
+                        .or_default()
+                        .push(LspTextEdit {
+                            range,
+                            new_text: new_body,
+                        });
+                }
+                Err(e) => {
+                    return Ok(KnotUpdateStorySettingsResponse {
+                        success: false,
+                        error: Some(e),
+                    });
+                }
+            }
+        }
+
+        // Update or create StoryTitle if requested.
+        if let Some(ref title) = params.story_title {
+            let trimmed_title = title.trim();
+            if let Some((st_doc, _)) = inner.workspace.find_passage("StoryTitle") {
+                let st_uri = st_doc.uri.clone();
+                let st_text = if st_uri == sd_uri {
+                    Some(sd_text.clone())
+                } else {
+                    inner.open_documents.get(&st_uri).cloned()
+                };
+                if let Some(text) = st_text
+                    && let Some((h_line, end_line)) = find_passage_block_range(&text, "StoryTitle")
+                {
+                    let body_start = h_line + 1;
+                    let edit = LspTextEdit {
+                        range: lsp_types::Range {
+                            start: lsp_types::Position {
+                                line: body_start,
+                                character: 0,
+                            },
+                            end: lsp_types::Position {
+                                line: end_line,
+                                character: 0,
+                            },
+                        },
+                        new_text: format!("{}\n\n", trimmed_title),
+                    };
+                    changes.entry(st_uri).or_default().push(edit);
+                }
+            } else {
+                // Prepend a new StoryTitle block at the top of StoryData's file.
+                changes
+                    .entry(sd_uri.clone())
+                    .or_default()
+                    .push(LspTextEdit {
+                        range: lsp_types::Range {
+                            start: lsp_types::Position {
+                                line: 0,
+                                character: 0,
+                            },
+                            end: lsp_types::Position {
+                                line: 0,
+                                character: 0,
+                            },
+                        },
+                        new_text: format!(":: StoryTitle\n{}\n\n", trimmed_title),
+                    });
+            }
+        }
+
+        for edits in changes.values_mut() {
+            edits.sort_by_key(|e| (e.range.start.line, e.range.start.character));
+        }
+
+        drop(inner);
+
+        if !changes.is_empty() {
+            let workspace_edit = WorkspaceEdit {
+                changes: Some(changes),
+                document_changes: None,
+                change_annotations: None,
+            };
+            if let Err(e) = self.client.apply_edit(workspace_edit).await {
+                return Ok(KnotUpdateStorySettingsResponse {
+                    success: false,
+                    error: Some(format!("Failed to apply workspace edit: {}", e)),
+                });
+            }
+        }
+
+        // Sync derived workspace metadata when start_passage or format changes.
+        if params.start_passage.is_some()
+            || params.format.is_some()
+            || params.format_version.is_some()
+            || params.ifid.is_some()
+        {
+            let mut inner = self.inner.write().await;
+            if let Some(metadata) = inner.workspace.metadata.as_mut() {
+                if let Some(ref start) = params.start_passage {
+                    metadata.start_passage = start.clone();
+                }
+                if let Some(ref fmt) = params.format
+                    && let Ok(parsed_fmt) = fmt.parse::<knot_core::passage::StoryFormat>()
+                {
+                    metadata.format = parsed_fmt;
+                }
+                if let Some(ref ver) = params.format_version {
+                    metadata.format_version = Some(ver.clone());
+                }
+                if let Some(ref ifid) = params.ifid {
+                    metadata.ifid = Some(ifid.clone());
+                }
+            }
+            if params.start_passage.is_some() {
+                inner
+                    .workspace
+                    .graph
+                    .remove_edges_of_type(knot_core::graph::EdgeType::Upstream);
+                inner.workspace.rebuild_upstream_edges();
+            }
+        }
+
+        Ok(KnotUpdateStorySettingsResponse {
+            success: true,
+            error: None,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers for passage blocks, sorting, and StoryData settings
+// ---------------------------------------------------------------------------
+
+/// Find the `[header_line, end_line)` line range of the first passage matching `name`.
+fn find_passage_block_range(text: &str, name: &str) -> Option<(u32, u32)> {
+    let mut header_line: Option<u32> = None;
+    let mut end_line: u32 = text.lines().count() as u32;
+    let mut seen = false;
+    for (i, line) in text.lines().enumerate() {
+        if !line.starts_with("::") {
+            continue;
+        }
+        if !seen {
+            if helpers::parse_passage_name_from_header(&line[2..]) == name {
+                header_line = Some(i as u32);
+                seen = true;
+            }
+        } else {
+            end_line = i as u32;
+            break;
+        }
+    }
+    header_line.map(|h| (h, end_line))
+}
+
+/// Extract a passage block with trailing blank separator lines stripped.
+fn extract_trimmed_block(text: &str, header_line: u32, end_line: u32) -> String {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .skip(header_line as usize)
+        .take((end_line - header_line) as usize)
+        .collect();
+    while lines.len() > 1 && lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Sort and coalesce adjacent/overlapping `[start, end)` line deletion ranges.
+fn merge_adjacent_deletions(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_by_key(|&(s, e)| (s, e));
+    let mut out: Vec<(u32, u32)> = vec![ranges[0]];
+    for (s, e) in ranges.into_iter().skip(1) {
+        let last = out.last_mut().unwrap();
+        if s <= last.1 {
+            last.1 = last.1.max(e);
+        } else {
+            out.push((s, e));
+        }
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+struct SortPassageMeta {
+    is_special_or_meta: bool,
+    position: Option<(f64, f64)>,
+    group: Option<String>,
+}
+
+struct SortBlock {
+    name: String,
+    body: String,
+    rank: u8,
+    position: Option<(f64, f64)>,
+    group_key: String,
+}
+
+/// Sort passages inside a `.twee` file while preserving preamble and line endings.
+fn sort_twee_file_text(
+    raw_text: &str,
+    meta_by_name: &HashMap<String, SortPassageMeta>,
+    mode: &str,
+    pin_special: bool,
+) -> (String, u32) {
+    let eol = if raw_text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_newline = raw_text.ends_with('\n');
+
+    let mut preamble: Vec<&str> = Vec::new();
+    let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut current: Option<(String, Vec<&str>)> = None;
+
+    for line in raw_text.lines() {
+        if line.starts_with("::") {
+            if let Some(prev) = current.take() {
+                blocks.push(prev);
+            }
+            let name = helpers::parse_passage_name_from_header(&line[2..]);
+            current = Some((name, vec![line]));
+        } else if let Some((_, ref mut lines)) = current {
+            lines.push(line);
+        } else {
+            preamble.push(line);
+        }
+    }
+    if let Some(last) = current.take() {
+        blocks.push(last);
+    }
+
+    let passage_count = blocks.len() as u32;
+    if passage_count <= 1 {
+        return (raw_text.to_string(), passage_count);
+    }
+
+    let mut trimmed_blocks: Vec<SortBlock> = blocks
+        .into_iter()
+        .map(|(name, mut lines)| {
+            while lines.len() > 1 && lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let meta = meta_by_name.get(&name).cloned().unwrap_or_default();
+            let rank = if pin_special {
+                if name == "StoryTitle" {
+                    0
+                } else if name == "StoryData" {
+                    1
+                } else if meta.is_special_or_meta {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                3
+            };
+            let group_key = meta.group.unwrap_or_default().to_lowercase();
+            SortBlock {
+                name,
+                body: lines.join(eol),
+                rank,
+                position: meta.position,
+                group_key,
+            }
+        })
+        .collect();
+
+    trimmed_blocks.sort_by(|a, b| {
+        a.rank.cmp(&b.rank).then_with(|| match mode {
+            "position" => {
+                let pa = a.position.unwrap_or((f64::MAX, f64::MAX));
+                let pb = b.position.unwrap_or((f64::MAX, f64::MAX));
+                pa.1.total_cmp(&pb.1)
+                    .then_with(|| pa.0.total_cmp(&pb.0))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+            "group" => {
+                let ga = if a.group_key.is_empty() { 1 } else { 0 };
+                let gb = if b.group_key.is_empty() { 1 } else { 0 };
+                ga.cmp(&gb)
+                    .then_with(|| a.group_key.cmp(&b.group_key))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        })
+    });
+
+    while preamble.last().is_some_and(|l| l.trim().is_empty()) {
+        preamble.pop();
+    }
+
+    let mut out = String::new();
+    if !preamble.is_empty() {
+        out.push_str(&preamble.join(eol));
+        out.push_str(eol);
+        out.push_str(eol);
+    }
+    let sep = format!("{eol}{eol}");
+    out.push_str(
+        &trimmed_blocks
+            .into_iter()
+            .map(|b| b.body)
+            .collect::<Vec<_>>()
+            .join(&sep),
+    );
+    if trailing_newline {
+        out.push_str(eol);
+    }
+    (out, passage_count)
+}
+
+/// Compute the byte range and replacement JSON body for updating StoryData.
+fn compute_storydata_settings_edit(
+    text: &str,
+    params: &KnotUpdateStorySettingsParams,
+) -> Result<(std::ops::Range<usize>, String), String> {
+    let (header_line, end_line) = find_passage_block_range(text, "StoryData")
+        .ok_or_else(|| "StoryData header not found".to_string())?;
+    let body_start_line = header_line + 1;
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let body_start_byte: usize = lines
+        .iter()
+        .take(body_start_line as usize)
+        .map(|l| l.len() + 1)
+        .sum();
+    let body_end_byte: usize = lines
+        .iter()
+        .take(end_line as usize)
+        .map(|l| l.len() + 1)
+        .sum::<usize>()
+        .min(text.len());
+
+    let raw_body = text.get(body_start_byte..body_end_byte).unwrap_or_default();
+    let mut json_val: serde_json::Value = serde_json::from_str(raw_body.trim())
+        .map_err(|e| format!("StoryData body is not valid JSON: {}", e))?;
+
+    let obj = json_val
+        .as_object_mut()
+        .ok_or_else(|| "StoryData JSON must be an object".to_string())?;
+
+    if let Some(ref start) = params.start_passage {
+        obj.insert(
+            "start".to_string(),
+            serde_json::Value::String(start.clone()),
+        );
+    }
+    if let Some(ref format) = params.format {
+        obj.insert(
+            "format".to_string(),
+            serde_json::Value::String(format.clone()),
+        );
+    }
+    if let Some(ref ver) = params.format_version {
+        obj.insert(
+            "format-version".to_string(),
+            serde_json::Value::String(ver.clone()),
+        );
+    }
+    if let Some(ref ifid) = params.ifid {
+        obj.insert("ifid".to_string(), serde_json::Value::String(ifid.clone()));
+    }
+    if let Some(ref tc) = params.tag_colors {
+        if tc.is_empty() {
+            obj.remove("tag-colors");
+        } else {
+            let mut sorted: Vec<(&String, &String)> = tc.iter().collect();
+            sorted.sort_by_key(|(k, _)| k.as_str());
+            let mut map = serde_json::Map::new();
+            for (k, v) in sorted {
+                if !v.trim().is_empty() {
+                    map.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
+            }
+            if map.is_empty() {
+                obj.remove("tag-colors");
+            } else {
+                obj.insert("tag-colors".to_string(), serde_json::Value::Object(map));
+            }
+        }
+    }
+
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let pretty = serde_json::to_string_pretty(&json_val)
+        .map_err(|e| format!("Failed to serialize StoryData JSON: {}", e))?;
+    let formatted = if eol == "\r\n" {
+        pretty.replace('\n', "\r\n")
+    } else {
+        pretty
+    };
+    let trailing = if end_line < text.lines().count() as u32 {
+        format!("{eol}{eol}")
+    } else {
+        eol.to_string()
+    };
+
+    Ok((
+        body_start_byte..body_end_byte,
+        format!("{formatted}{trailing}"),
+    ))
 }
 
 /// Compute the surgical text edit that writes `"start": "<name>"` into a
@@ -1478,5 +2590,74 @@ mod tests {
     fn rejects_non_string_value() {
         let body = "{\"start\": 42}";
         assert!(compute_storydata_start_edit(body, "X").is_none());
+    }
+
+    #[test]
+    fn merges_adjacent_deletion_ranges() {
+        let merged = super::merge_adjacent_deletions(vec![(10, 15), (0, 5), (5, 10), (20, 25)]);
+        assert_eq!(merged, vec![(0, 15), (20, 25)]);
+    }
+
+    #[test]
+    fn sorts_twee_file_alpha_and_pins_metadata() {
+        let raw = ":: Zebra\nZ body\n\n:: Alpha\nA body\n\n:: StoryData\n{\"ifid\":\"X\"}\n\n:: StoryTitle\nMy Game\n";
+        let meta = std::collections::HashMap::new();
+        let (sorted, count) = super::sort_twee_file_text(raw, &meta, "alpha", true);
+        assert_eq!(count, 4);
+        assert!(sorted.starts_with(":: StoryTitle\nMy Game\n\n:: StoryData\n"));
+        let alpha_pos = sorted.find(":: Alpha").unwrap();
+        let zebra_pos = sorted.find(":: Zebra").unwrap();
+        assert!(alpha_pos < zebra_pos);
+    }
+
+    #[test]
+    fn sorts_twee_file_by_position_and_preserves_crlf() {
+        let raw = ":: Bottom\r\nb\r\n\r\n:: Top\r\nt\r\n";
+        let meta = std::collections::HashMap::from([
+            (
+                "Bottom".to_string(),
+                super::SortPassageMeta {
+                    position: Some((100.0, 200.0)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Top".to_string(),
+                super::SortPassageMeta {
+                    position: Some((100.0, 20.0)),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (sorted, count) = super::sort_twee_file_text(raw, &meta, "position", true);
+        assert_eq!(count, 2);
+        assert_eq!(sorted, ":: Top\r\nt\r\n\r\n:: Bottom\r\nb\r\n");
+    }
+
+    #[test]
+    fn updates_storydata_settings_and_preserves_unknown_keys() {
+        let text = ":: StoryData\n{\n  \"ifid\": \"OLD\",\n  \"format\": \"SugarCube\",\n  \"custom-key\": 123\n}\n\n:: Start\nHi\n";
+        let params = crate::lsp_ext::KnotUpdateStorySettingsParams {
+            workspace_uri: String::new(),
+            story_title: None,
+            start_passage: Some("Intro".to_string()),
+            format: None,
+            format_version: Some("2.37.3".to_string()),
+            ifid: None,
+            tag_colors: Some(std::collections::HashMap::from([(
+                "combat".to_string(),
+                "#c62828".to_string(),
+            )])),
+        };
+        let (range, replacement) =
+            super::compute_storydata_settings_edit(text, &params).expect("should succeed");
+        let parsed: serde_json::Value =
+            serde_json::from_str(replacement.trim()).expect("valid JSON");
+        assert_eq!(parsed["ifid"], "OLD");
+        assert_eq!(parsed["custom-key"], 123);
+        assert_eq!(parsed["start"], "Intro");
+        assert_eq!(parsed["format-version"], "2.37.3");
+        assert_eq!(parsed["tag-colors"]["combat"], "#c62828");
+        assert!(range.start < range.end);
     }
 }

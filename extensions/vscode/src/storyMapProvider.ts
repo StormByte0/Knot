@@ -26,6 +26,8 @@ import * as fs from 'fs';
 import {
     KnotLanguageClient,
     KnotGraphResponse,
+    KnotProfileResponse,
+    KnotGenerateIfidResponse,
     KnotUpdatePositionsResponse,
     KnotUpdatePassageMetadataParams,
     KnotUpdatePassageMetadataResponse,
@@ -33,8 +35,14 @@ import {
     KnotBulkUpdateMetadataResponse,
     KnotCreatePassageParams,
     KnotCreatePassageResponse,
-    KnotMovePassageParams,
-    KnotMovePassageResponse,
+    KnotMovePassagesParams,
+    KnotMovePassagesResponse,
+    KnotDuplicatePassageParams,
+    KnotDuplicatePassageResponse,
+    KnotSortFilePassagesParams,
+    KnotSortFilePassagesResponse,
+    KnotUpdateStorySettingsParams,
+    KnotUpdateStorySettingsResponse,
     KnotDeletePassageParams,
     KnotDeletePassageResponse,
     KnotRenamePassageParams,
@@ -43,6 +51,7 @@ import {
     KnotSetStartPassageResponse,
 } from './types';
 import { navigateToPassage, findTargetViewColumn } from './navigation';
+import { isWatchActive } from './watchState';
 
 // ---------------------------------------------------------------------------
 // Story Map output channel — shared across all instances
@@ -269,6 +278,7 @@ export class StoryMapPanelManager {
             this._lastPublishedNodeCount = nodeCount;
             this._postGraphData();
             this._pushWorkspaceFiles();
+            this._pushProjectStatus();
         } catch (e) {
             console.error('[Knot] Failed to fetch story graph:', e);
             getStoryMapChannel().appendLine(`❌ [${new Date().toLocaleTimeString()}] Failed to fetch story graph: ${String(e)}`);
@@ -324,6 +334,52 @@ export class StoryMapPanelManager {
     private _sourceDirSegment(): string {
         const raw = vscode.workspace.getConfiguration('knot').get<string>('build.sourceDir') || '';
         return raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    }
+
+    /** Fetch summary story metadata + watch state and push to the webview. */
+    private async _pushProjectStatus() {
+        if (!this._panel) {
+            return;
+        }
+        const workspaceUri = this._workspaceUri();
+        let profile: KnotProfileResponse | null = null;
+        if (this._client && this._client.isRunning() && workspaceUri) {
+            try {
+                profile = await this._client.sendRequest<KnotProfileResponse>('knot/profile', {
+                    workspace_uri: workspaceUri,
+                });
+            } catch (e) {
+                console.warn('[Knot] Failed to fetch profile for Story Map:', e);
+            }
+        }
+        if (this._panel) {
+            this._panel.webview.postMessage({
+                command: 'updateProjectInfo',
+                profile,
+                watchActive: isWatchActive(),
+            });
+        }
+    }
+
+    /** Resolve a validated relative `.twee`/`.tw` path inside `sourceDir`
+     *  (or workspace root when unset) to a file URI. */
+    private _resolveNewTweeFile(workspaceUri: string, rawNewFile: string): string | null {
+        const rel = `${rawNewFile}`.trim().replace(/\\/g, '/');
+        if (!rel || rel.includes('..') || !/\.(twee|tw)$/i.test(rel)) {
+            const sourceDir = this._sourceDirSegment();
+            vscode.window.showErrorMessage(
+                `Knot: Invalid new file name '${rel}' — must be a .twee/.tw path inside ${sourceDir ? `the source directory (${sourceDir})` : 'the workspace'}`);
+            return null;
+        }
+        const root = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(workspaceUri));
+        if (!root) {
+            return null;
+        }
+        const sourceDir = this._sourceDirSegment();
+        const baseUri = sourceDir
+            ? vscode.Uri.joinPath(root.uri, ...sourceDir.split('/'))
+            : root.uri;
+        return vscode.Uri.joinPath(baseUri, ...rel.split('/')).toString();
     }
 
     /** Refresh the graph after a workspace edit round-trips through the
@@ -508,11 +564,8 @@ export class StoryMapPanelManager {
                 }
                 case 'createPassage': {
                     // GUI passage creation (Tier B): new passage from the
-                    // graph (context menu / double-click). The webview's
-                    // file picker sends either `target_file` (an existing
-                    // .twee URI) or `new_file` (a workspace-relative path
-                    // for a file that should be created with the passage).
-                    const { name, tags, position, target_file, new_file } = message;
+                    // graph (context menu / double-click / toolbar / linked).
+                    const { name, tags, position, target_file, new_file, color, group, link_from } = message;
                     const workspaceUri = this._workspaceUri();
                     if (!this._client || !this._client.isRunning() || !workspaceUri) {
                         break;
@@ -524,28 +577,15 @@ export class StoryMapPanelManager {
                     if (tags !== undefined) params.tags = tags;
                     if (position !== undefined) params.position = position;
                     if (target_file !== undefined) params.target_file = target_file;
+                    if (color !== undefined && color !== null) params.color = color;
+                    if (group !== undefined && group !== null) params.group = group;
+                    if (link_from !== undefined && link_from !== null && `${link_from}`.trim() !== '') {
+                        params.link_from = `${link_from}`;
+                    }
                     if (new_file !== undefined && new_file !== null && `${new_file}`.trim() !== '') {
-                        // Resolve the relative path against the SOURCE
-                        // directory (`knot.build.sourceDir`, falling back
-                        // to the workspace root) — new game files must
-                        // land where Tweego actually compiles from, not
-                        // in the project root. The server re-validates
-                        // (extension + root confinement) before creating.
-                        const rel = `${new_file}`.trim().replace(/\\/g, '/');
-                        if (rel.includes('..') || !/\.(twee|tw)$/i.test(rel)) {
-                            const sourceDir = this._sourceDirSegment();
-                            vscode.window.showErrorMessage(
-                                `Knot: Invalid new file name '${rel}' — must be a .twee/.tw path inside ${sourceDir ? `the source directory (${sourceDir})` : 'the workspace'}`);
-                            break;
-                        }
-                        const root = vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(workspaceUri));
-                        if (!root) break;
-                        const sourceDir = this._sourceDirSegment();
-                        const baseUri = sourceDir
-                            ? vscode.Uri.joinPath(root.uri, ...sourceDir.split('/'))
-                            : root.uri;
-                        const newUri = vscode.Uri.joinPath(baseUri, ...rel.split('/'));
-                        params.target_file = newUri.toString();
+                        const resolved = this._resolveNewTweeFile(workspaceUri, `${new_file}`);
+                        if (!resolved) break;
+                        params.target_file = resolved;
                         params.create_file = true;
                     }
                     try {
@@ -564,64 +604,95 @@ export class StoryMapPanelManager {
                     }
                     break;
                 }
+                case 'movePassages':
                 case 'movePassage': {
-                    // GUI passage move (Tier B): relocate passage blocks to
-                    // another existing twee file. Multi-select moves fan out
-                    // into sequential per-passage requests (the server holds
-                    // the write lock, so they serialize), then ONE refresh.
-                    const { passage_names, target_file } = message;
+                    // Atomic batch relocation to an existing OR brand-new .twee file.
+                    const { passage_names, target_file, new_file } = message;
                     const workspaceUri = this._workspaceUri();
                     if (!this._client || !this._client.isRunning() || !workspaceUri) {
                         break;
                     }
                     if (!Array.isArray(passage_names) || passage_names.length === 0) break;
-                    if (typeof target_file !== 'string' || !target_file) break;
 
-                    const targetName = vscode.Uri.parse(target_file).path.split('/').pop() || target_file;
-                    let moved = 0;
-                    let skipped = 0;
-                    const errors: string[] = [];
-                    for (const name of passage_names) {
-                        const params: KnotMovePassageParams = {
-                            workspace_uri: workspaceUri,
-                            passage_name: name,
-                            target_file,
-                        };
-                        try {
-                            const result = await this._client.sendRequest<KnotMovePassageResponse>(
-                                'knot/movePassage', params,
-                            );
-                            if (result.success) {
-                                moved++;
-                            } else if (result.error && /already lives/i.test(result.error)) {
-                                skipped++;
-                            } else if (result.error) {
-                                errors.push(result.error);
-                            }
-                        } catch (e) {
-                            console.error('[Knot] Failed to move passage:', e);
-                            errors.push(`Request failed for '${name}'`);
+                    let resolvedTarget = typeof target_file === 'string' && target_file ? target_file : '';
+                    let createFile = false;
+                    if (typeof new_file === 'string' && new_file.trim() !== '') {
+                        const resolved = this._resolveNewTweeFile(workspaceUri, new_file);
+                        if (!resolved) break;
+                        resolvedTarget = resolved;
+                        createFile = true;
+                    }
+                    if (!resolvedTarget) break;
+
+                    const targetName = vscode.Uri.parse(resolvedTarget).path.split('/').pop() || resolvedTarget;
+                    const params: KnotMovePassagesParams = {
+                        workspace_uri: workspaceUri,
+                        passage_names,
+                        target_file: resolvedTarget,
+                        create_file: createFile,
+                    };
+                    try {
+                        const result = await this._client.sendRequest<KnotMovePassagesResponse>(
+                            'knot/movePassages', params,
+                        );
+                        const parts: string[] = [
+                            `Moved ${result.moved_count} passage${result.moved_count === 1 ? '' : 's'} to ${targetName}`,
+                        ];
+                        if (result.skipped_count > 0) {
+                            parts.push(`${result.skipped_count} already there`);
                         }
+                        if (!result.success && result.errors?.length) {
+                            vscode.window.showWarningMessage(
+                                `Knot: ${parts.join(' — ')}. ${result.errors.slice(0, 2).join('; ')}`);
+                        } else {
+                            vscode.window.setStatusBarMessage(`Knot: ${parts.join(' — ')}`, 4000);
+                        }
+                        this._refreshAfterEdit();
+                    } catch (e) {
+                        console.error('[Knot] Failed to move passages:', e);
+                        vscode.window.showErrorMessage('Knot: Failed to move passages.');
                     }
-
-                    const parts: string[] = [`Moved ${moved} passage${moved === 1 ? '' : 's'} to ${targetName}`];
-                    if (skipped > 0) {
-                        parts.push(`${skipped} already there`);
+                    break;
+                }
+                case 'duplicatePassage': {
+                    const { source_name, new_name, target_file, position, open_after } = message;
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri) {
+                        break;
                     }
-                    if (errors.length > 0) {
-                        vscode.window.showWarningMessage(
-                            `Knot: ${parts.join(' — ')}. ${errors.slice(0, 2).join('; ')}`);
-                    } else {
-                        vscode.window.setStatusBarMessage(`Knot: ${parts.join(' — ')}`, 4000);
+                    const params: KnotDuplicatePassageParams = {
+                        workspace_uri: workspaceUri,
+                        source_name,
+                        new_name,
+                    };
+                    if (target_file) params.target_file = target_file;
+                    if (position) params.position = position;
+                    try {
+                        const result = await this._client.sendRequest<KnotDuplicatePassageResponse>(
+                            'knot/duplicatePassage', params,
+                        );
+                        if (!result.success) {
+                            vscode.window.showErrorMessage(`Knot: ${result.error ?? 'Failed to duplicate passage'}`);
+                        } else {
+                            vscode.window.setStatusBarMessage(`Knot: Duplicated '${source_name}' → '${new_name}'`, 3000);
+                            this._refreshAfterEdit();
+                            if (open_after) {
+                                setTimeout(() => {
+                                    navigateToPassage(new_name, result.line ?? undefined);
+                                }, 450);
+                            }
+                        }
+                    } catch (e) {
+                        console.error('[Knot] Failed to duplicate passage:', e);
+                        vscode.window.showErrorMessage('Knot: Failed to duplicate passage.');
                     }
-                    this._refreshAfterEdit();
                     break;
                 }
                 case 'bulkUpdateMetadata': {
                     // Atomic multi-passage metadata edit: group create /
                     // rename / dissolve and multi-select tag/color/group/
                     // size edits — ONE request, ONE refresh.
-                    const { passage_names, tags, group, color, size } = message;
+                    const { passage_names, tags, add_tags, remove_tags, group, color, size } = message;
                     const workspaceUri = this._workspaceUri();
                     if (!this._client || !this._client.isRunning() || !workspaceUri) {
                         break;
@@ -632,6 +703,8 @@ export class StoryMapPanelManager {
                         passage_names,
                     };
                     if (tags !== undefined) params.tags = tags;
+                    if (add_tags !== undefined) params.add_tags = add_tags;
+                    if (remove_tags !== undefined) params.remove_tags = remove_tags;
                     if (group !== undefined) params.group = group;
                     if (color !== undefined) params.color = color;
                     if (size !== undefined) params.size = size;
@@ -654,6 +727,152 @@ export class StoryMapPanelManager {
                         console.error('[Knot] Failed to bulk update metadata:', e);
                         vscode.window.showErrorMessage('Knot: Failed to bulk update passage metadata.');
                     }
+                    break;
+                }
+                case 'deletePassages': {
+                    const { passage_names, strip_links } = message;
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri) {
+                        break;
+                    }
+                    if (!Array.isArray(passage_names) || passage_names.length === 0) break;
+                    let deleted = 0;
+                    let totalStripped = 0;
+                    const errors: string[] = [];
+                    for (const name of passage_names) {
+                        const params: KnotDeletePassageParams = {
+                            workspace_uri: workspaceUri,
+                            passage_name: name,
+                            strip_links: !!strip_links,
+                        };
+                        try {
+                            const result = await this._client.sendRequest<KnotDeletePassageResponse>(
+                                'knot/deletePassage', params,
+                            );
+                            if (result.success) {
+                                deleted++;
+                                totalStripped += result.links_stripped ?? 0;
+                            } else if (result.error) {
+                                errors.push(result.error);
+                            }
+                        } catch (e) {
+                            console.error('[Knot] Failed to delete passage:', e);
+                            errors.push(`Failed to delete '${name}'`);
+                        }
+                    }
+                    const strippedMsg = totalStripped > 0
+                        ? ` (${totalStripped} link${totalStripped === 1 ? '' : 's'} removed)`
+                        : '';
+                    if (errors.length > 0) {
+                        vscode.window.showWarningMessage(
+                            `Knot: Deleted ${deleted}/${passage_names.length} passages${strippedMsg}. ${errors.slice(0, 2).join('; ')}`);
+                    } else {
+                        vscode.window.setStatusBarMessage(
+                            `Knot: Deleted ${deleted} passage${deleted === 1 ? '' : 's'}${strippedMsg}`, 4000);
+                    }
+                    this._refreshAfterEdit();
+                    break;
+                }
+                case 'sortFilePassages': {
+                    const { file_uri, mode, pin_special } = message;
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri || !file_uri) {
+                        break;
+                    }
+                    const params: KnotSortFilePassagesParams = {
+                        workspace_uri: workspaceUri,
+                        file_uri,
+                        mode,
+                        pin_special: pin_special !== false,
+                    };
+                    try {
+                        const result = await this._client.sendRequest<KnotSortFilePassagesResponse>(
+                            'knot/sortFilePassages', params,
+                        );
+                        if (!result.success) {
+                            vscode.window.showErrorMessage(`Knot: ${result.error ?? 'Failed to sort file passages'}`);
+                        } else {
+                            vscode.window.setStatusBarMessage(
+                                `Knot: Sorted ${result.passage_count} passages (${mode})`, 3000);
+                            this._refreshAfterEdit();
+                        }
+                    } catch (e) {
+                        console.error('[Knot] Failed to sort file passages:', e);
+                        vscode.window.showErrorMessage('Knot: Failed to sort file passages.');
+                    }
+                    break;
+                }
+                case 'updateStorySettings': {
+                    const { story_title, start_passage, format, format_version, ifid, tag_colors } = message;
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri) {
+                        break;
+                    }
+                    const params: KnotUpdateStorySettingsParams = {
+                        workspace_uri: workspaceUri,
+                    };
+                    if (story_title !== undefined) params.story_title = story_title;
+                    if (start_passage !== undefined) params.start_passage = start_passage;
+                    if (format !== undefined) params.format = format;
+                    if (format_version !== undefined) params.format_version = format_version;
+                    if (ifid !== undefined) params.ifid = ifid;
+                    if (tag_colors !== undefined) params.tag_colors = tag_colors;
+                    try {
+                        const result = await this._client.sendRequest<KnotUpdateStorySettingsResponse>(
+                            'knot/updateStorySettings', params,
+                        );
+                        if (!result.success) {
+                            vscode.window.showErrorMessage(`Knot: ${result.error ?? 'Failed to update story settings'}`);
+                        } else {
+                            vscode.window.setStatusBarMessage('Knot: Story settings updated', 3000);
+                            this._refreshAfterEdit();
+                        }
+                    } catch (e) {
+                        console.error('[Knot] Failed to update story settings:', e);
+                        vscode.window.showErrorMessage('Knot: Failed to update story settings.');
+                    }
+                    break;
+                }
+                case 'generateIfid': {
+                    const workspaceUri = this._workspaceUri();
+                    if (!this._client || !this._client.isRunning() || !workspaceUri) {
+                        break;
+                    }
+                    try {
+                        const result = await this._client.sendRequest<KnotGenerateIfidResponse>(
+                            'knot/generateIfid', { workspace_uri: workspaceUri },
+                        );
+                        this._panel?.webview.postMessage({
+                            command: 'ifidGenerated',
+                            ifid: result.ifid,
+                        });
+                    } catch (e) {
+                        console.error('[Knot] Failed to generate IFID:', e);
+                        vscode.window.showErrorMessage('Knot: Failed to generate IFID.');
+                    }
+                    break;
+                }
+                case 'buildStory': {
+                    await vscode.commands.executeCommand('knot.build');
+                    this._pushProjectStatus();
+                    break;
+                }
+                case 'playStory': {
+                    await vscode.commands.executeCommand('knot.play');
+                    break;
+                }
+                case 'playFromPassage': {
+                    await vscode.commands.executeCommand('knot.playFromPassage', message.passage_name);
+                    break;
+                }
+                case 'toggleWatch': {
+                    await vscode.commands.executeCommand('knot.toggleWatch');
+                    this._pushProjectStatus();
+                    break;
+                }
+                case 'configureStoryFormats': {
+                    await vscode.commands.executeCommand('knot.configureStoryFormats');
+                    this.refreshGraph();
                     break;
                 }
                 case 'deletePassage': {
@@ -779,19 +998,9 @@ export class StoryMapPanelManager {
             }
         });
 
-        // Initial graph load
+        // Initial graph load (also pushes workspace files & project info)
         if (this._client && this._client.isRunning()) {
-            const workspaceFolders = vscode.workspace.workspaceFolders;
-            if (workspaceFolders && workspaceFolders.length > 0) {
-                this._client.sendRequest<KnotGraphResponse>('knot/graph', {
-                    workspace_uri: workspaceFolders[0].uri.toString(),
-                }).then((result) => {
-                    this._graphData = result;
-                    this._postGraphData();
-                }).catch((e) => {
-                    console.error('[Knot] Failed to fetch initial graph data:', e);
-                });
-            }
+            this.refreshGraph();
         }
     }
 

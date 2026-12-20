@@ -93,70 +93,10 @@ impl SnowmanPlugin {
     // Pass 1: Split source into passages (byte-offset tracking)
     // -----------------------------------------------------------------------
 
-    /// Split source into passages using proper byte-offset tracking.
-    ///
-    /// Returns a list of `(TweeHeader, body_text)` pairs. The body text is
-    /// the raw text between the end of this header line and the start of the
-    /// next header (or end of file).
+    /// Split source into passages via the unified single-pass header splitter.
+    #[inline]
     fn split_passages<'a>(&self, text: &'a str) -> Vec<(TweeHeader, &'a str)> {
-        // Collect header spans: (line_idx, line_start, line_end) for each
-        // detected header line.
-        let mut header_spans: Vec<(u32, usize, usize)> = Vec::new();
-        let mut byte_offset = 0;
-
-        for (line_idx, line) in text.lines().enumerate() {
-            let line_start = byte_offset;
-            let line_end = line_start + line.len();
-
-            if header::is_header_line(line) {
-                header_spans.push((line_idx as u32, line_start, line_end));
-            }
-
-            // Detect actual newline length: CRLF is 2 bytes, LF is 1 byte.
-            let newline_len = if text.get(line_end..line_end + 2) == Some("\r\n") {
-                2
-            } else if line_end < text.len() {
-                1
-            } else {
-                0
-            };
-            byte_offset = line_end + newline_len;
-        }
-
-        // Build passage bodies and parse headers via the unified parser.
-        let mut results = Vec::new();
-        for &(line_idx, line_start, line_end) in &header_spans {
-            let header_line = &text[line_start..line_end];
-
-            // Use the unified header parser for content extraction.
-            let mut header = match header::parse_twee_header(header_line, line_start) {
-                Some(h) => h,
-                None => continue,
-            };
-            header.line = line_idx;
-
-            // Body starts after the header line + its trailing newline (CRLF = 2, LF = 1)
-            let newline_len = if text.get(line_end..line_end + 2) == Some("\r\n") {
-                2
-            } else if line_end < text.len() {
-                1
-            } else {
-                0
-            };
-            let body_start = line_end + newline_len;
-
-            // Body ends at the start of the next header, or end of text.
-            let body_end = header_spans
-                .iter()
-                .find(|&&(_, s, _)| s > line_start)
-                .map(|&(_, s, _)| s)
-                .unwrap_or(text.len());
-
-            let body = text.get(body_start..body_end).unwrap_or("");
-            results.push((header, body));
-        }
-
-        results
+        header::split_passages(text)
     }
 
     // -----------------------------------------------------------------------

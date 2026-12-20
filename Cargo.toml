@@ -19,7 +19,16 @@ tower-lsp = "0.20"
 lsp-types = "0.94"
 
 # Async
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-std",
+    "io-util",
+    "fs",
+    "process",
+] }
 
 # Graph
 petgraph = "0.8"
@@ -32,7 +41,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Parsing
-logos = "0.16"
 regex = "1"
 oxc_ast = "0.150"
 oxc_allocator = "0.150"
@@ -53,3 +61,11 @@ knot-formats = { path = "crates/formats" }
 # Shared across multiple crates
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
+
+# Release profile: cross-crate LTO + single codegen unit + symbol stripping.
+# NOTE: Keep default `panic = "unwind"` because `knot-server` uses
+# `std::panic::catch_unwind` to isolate live-edit format-plugin panics.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

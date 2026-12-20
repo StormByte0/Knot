@@ -1,30 +1,59 @@
 //! Oxc JS parser wrapper for Knot.
 //!
-//! Provides two entry points:
+//! Provides two single-parse entry points backed by a thread-local reusable bump
+//! arena (see `ENGINEERING_HISTORY.md` §3.1 & §4):
 //!
-//! - [`parse_js()`] — parse for diagnostics only. Use when you only need to
-//!   report syntax errors and do not need to walk the AST (e.g. the
-//!   SugarCube `js_validate` pass).
-//! - [`parse_and_visit()`] — parse once and run a visitor on the AST inline.
-//!   Use when you need to extract information from the AST (variable writes,
-//!   token spans, etc.). This replaces the old `parse_js + with_program`
-//!   pattern, which parsed the source twice.
-//!
-//! ## Why two functions?
-//!
-//! `parse_js` drops the AST after collecting diagnostics. `parse_and_visit`
-//! runs the visitor before dropping the AST. Both parse exactly once.
-//!
-//! The previous API exposed a `JsParseOutput` with a `with_program` method
-//! that re-parsed the source on every call. Since every callsite called
-//! `with_program` at most once, the AST retention was pure overhead. The
-//! new API parses once and runs the visitor inline, eliminating the
-//! double-parse without retaining any AST state.
+//! - [`parse_js()`] — parse for syntax diagnostics only.
+//! - [`parse_and_visit()`] — parse once and run an inline visitor on the AST
+//!   before resetting the thread-local Oxc arena.
 
 #[cfg(test)]
 use super::types::record_parse_call;
 use super::types::{JsDiagnostic, JsDiagnosticSeverity, JsParseOutcome, ParseMode};
 use oxc_ast::ast::Program;
+use std::borrow::Cow;
+use std::cell::RefCell;
+
+thread_local! {
+    /// Thread-local Oxc bump arena reused across JS parses via [`oxc_allocator::Allocator::reset`].
+    ///
+    /// SugarCube passages invoke `parse_and_visit` for dozens of tiny inline macro
+    /// expressions (`<<set>>`, `<<if>>`, `<<print>>`, etc.). Reusing one warm arena
+    /// per worker thread eliminates thousands of per-snippet arena allocations.
+    static OXC_ALLOCATOR: RefCell<oxc_allocator::Allocator> =
+        RefCell::new(oxc_allocator::Allocator::default());
+}
+
+/// Run `f` with the thread-local Oxc arena, resetting it on exit (including unwinds).
+/// Falls back to a fresh [`oxc_allocator::Allocator`] if called re-entrantly.
+fn with_oxc_allocator<R>(f: impl FnOnce(&oxc_allocator::Allocator) -> R) -> R {
+    struct ResetGuard<'a>(&'a mut oxc_allocator::Allocator);
+    impl Drop for ResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.reset();
+        }
+    }
+
+    OXC_ALLOCATOR.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut alloc) => {
+            let guard = ResetGuard(&mut alloc);
+            f(guard.0)
+        }
+        Err(_) => {
+            let alloc = oxc_allocator::Allocator::default();
+            f(&alloc)
+        }
+    })
+}
+
+/// Wrap `source` only when `ParseMode::Expression` requires parentheses; borrow otherwise.
+#[inline]
+fn prepare_source_text(source: &str, mode: ParseMode) -> Cow<'_, str> {
+    match mode {
+        ParseMode::Module | ParseMode::StatementList => Cow::Borrowed(source),
+        ParseMode::Expression => Cow::Owned(format!("({source})")),
+    }
+}
 
 /// Parse JavaScript source text with Oxc, returning only diagnostics.
 ///
@@ -52,29 +81,20 @@ use oxc_ast::ast::Program;
 /// assert!(!outcome.diagnostics.is_empty());
 /// ```
 pub fn parse_js(source: &str, mode: ParseMode) -> JsParseOutcome {
-    let allocator = oxc_allocator::Allocator::default();
-
-    // Prepare the source text based on parse mode.
-    // Oxc always parses as a module/script, so expressions need wrapping.
-    let source_text = match mode {
-        ParseMode::Module => source.to_string(),
-        ParseMode::Expression => format!("({})", source),
-        ParseMode::StatementList => source.to_string(),
-    };
-
+    let source_text = prepare_source_text(source, mode);
     let source_type = oxc_span::SourceType::default();
-    let parser = oxc_parser::Parser::new(&allocator, &source_text, source_type);
-    let result = parser.parse();
-    #[cfg(test)]
-    record_parse_call();
 
-    // oxc 0.150 (plan.md Phase 3.1): `panicked` was renamed to
-    // `fatal_error` ("the parser gave up — AST is invalid"), and the error
-    // list became the `Diagnostics` collection type.
-    let panicked = result.fatal_error;
-    let diagnostics = collect_diagnostics(&result.diagnostics, &source_text, mode);
+    with_oxc_allocator(|allocator| {
+        let parser = oxc_parser::Parser::new(allocator, &source_text, source_type);
+        let result = parser.parse();
+        #[cfg(test)]
+        record_parse_call();
 
-    JsParseOutcome::new(diagnostics, panicked)
+        let panicked = result.fatal_error;
+        let diagnostics = collect_diagnostics(&result.diagnostics, &source_text, mode);
+
+        JsParseOutcome::new(diagnostics, panicked)
+    })
 }
 
 /// Parse JavaScript source text with Oxc and run a visitor on the AST inline.
@@ -138,37 +158,26 @@ pub fn parse_and_visit<F, R>(
 where
     F: FnOnce(&Program<'_>) -> R,
 {
-    let allocator = oxc_allocator::Allocator::default();
-
-    // Prepare the source text based on parse mode.
-    let source_text = match mode {
-        ParseMode::Module => source.to_string(),
-        ParseMode::Expression => format!("({})", source),
-        ParseMode::StatementList => source.to_string(),
-    };
-
+    let source_text = prepare_source_text(source, mode);
     let source_type = oxc_span::SourceType::default();
-    let parser = oxc_parser::Parser::new(&allocator, &source_text, source_type);
-    let result = parser.parse();
-    #[cfg(test)]
-    record_parse_call();
 
-    // oxc 0.150 (plan.md Phase 3.1): `panicked` → `fatal_error`, errors →
-    // `diagnostics` (see parse_js).
-    let panicked = result.fatal_error;
-    let diagnostics = collect_diagnostics(&result.diagnostics, &source_text, mode);
+    with_oxc_allocator(|allocator| {
+        let parser = oxc_parser::Parser::new(allocator, &source_text, source_type);
+        let result = parser.parse();
+        #[cfg(test)]
+        record_parse_call();
 
-    // Run the visitor only if Oxc did not panic. When oxc DOES recover from a
-    // syntax error, the partial AST is still walked. But recovery is narrow:
-    // common authoring errors (missing operand, unclosed `{`, unterminated
-    // string) panic the parser and yield an empty AST — no visitor run.
-    let visitor_result = if panicked {
-        None
-    } else {
-        Some(visitor(&result.program))
-    };
+        let panicked = result.fatal_error;
+        let diagnostics = collect_diagnostics(&result.diagnostics, &source_text, mode);
 
-    (JsParseOutcome::new(diagnostics, panicked), visitor_result)
+        let visitor_result = if panicked {
+            None
+        } else {
+            Some(visitor(&result.program))
+        };
+
+        (JsParseOutcome::new(diagnostics, panicked), visitor_result)
+    })
 }
 
 /// Collect Oxc parse errors into `JsDiagnostic` instances.

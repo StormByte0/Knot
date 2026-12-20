@@ -24,6 +24,8 @@ export interface KnotGraphResponse {
     edges: KnotGraphEdge[];
     game_loops: KnotGameLoop[];
     layout?: string;
+    /** Twine 2 `tag-colors` map extracted from StoryData JSON. */
+    tag_colors?: Record<string, string>;
 }
 
 export interface KnotGraphNode {
@@ -469,6 +471,8 @@ export interface KnotBulkUpdateMetadataParams {
     color?: string | null;
     size?: { width: number; height: number } | null;
     tags?: string[];
+    add_tags?: string[];
+    remove_tags?: string[];
 }
 
 export interface KnotBulkUpdateMetadataResponse {
@@ -487,6 +491,10 @@ export interface KnotCreatePassageParams {
     /** When true and `target_file` doesn't exist yet, the server creates
      *  the file atomically together with the passage (CreateFile + Edit). */
     create_file?: boolean;
+    color?: string;
+    group?: string;
+    /** Optional source passage to append `[[name]]` to in the same edit. */
+    link_from?: string;
 }
 
 export interface KnotCreatePassageResponse {
@@ -547,6 +555,68 @@ export interface KnotSetStartPassageParams {
 }
 
 export interface KnotSetStartPassageResponse {
+    success: boolean;
+    error?: string;
+}
+
+/** Request: knot/movePassages — atomic batch relocation (existing or new file). */
+export interface KnotMovePassagesParams {
+    workspace_uri: string;
+    passage_names: string[];
+    target_file: string;
+    create_file?: boolean;
+}
+
+export interface KnotMovePassagesResponse {
+    success: boolean;
+    moved_count: number;
+    skipped_count: number;
+    file?: string;
+    errors: string[];
+}
+
+/** Request: knot/duplicatePassage — clone header + body under a new name. */
+export interface KnotDuplicatePassageParams {
+    workspace_uri: string;
+    source_name: string;
+    new_name: string;
+    target_file?: string;
+    position?: { x: number; y: number };
+}
+
+export interface KnotDuplicatePassageResponse {
+    success: boolean;
+    file?: string;
+    line?: number;
+    error?: string;
+}
+
+/** Request: knot/sortFilePassages — reorder passage blocks within a .twee file. */
+export interface KnotSortFilePassagesParams {
+    workspace_uri: string;
+    file_uri: string;
+    mode: 'alpha' | 'position' | 'group';
+    pin_special?: boolean;
+}
+
+export interface KnotSortFilePassagesResponse {
+    success: boolean;
+    passage_count: number;
+    error?: string;
+}
+
+/** Request: knot/updateStorySettings — edit StoryTitle & StoryData fields. */
+export interface KnotUpdateStorySettingsParams {
+    workspace_uri: string;
+    story_title?: string;
+    start_passage?: string;
+    format?: string;
+    format_version?: string;
+    ifid?: string;
+    tag_colors?: Record<string, string>;
+}
+
+export interface KnotUpdateStorySettingsResponse {
     success: boolean;
     error?: string;
 }

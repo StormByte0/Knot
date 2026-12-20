@@ -86,17 +86,8 @@ fn annotate_script_passage(passage_ast: &mut PassageAst, body_text: &str, sugarc
     // Preprocess $var references for oxc (only when sugarcube_syntax is true)
     let preprocessed = js_preprocess::preprocess_for_oxc(body_text, sugarcube_syntax);
 
-    // Resilient Module-mode analysis (plan.md Phase 3.2): the whole region is
-    // parsed first (identical to the pre-3.2 behavior — the full suite is the
-    // golden test); only when oxc reports a FATAL error is the region
-    // re-parsed chunk-by-chunk so healthy statements keep their tokens and
-    // the diagnostics stay localized to the broken chunks. The old
-    // "NO tokens for the whole body" weakness (PLANNED_FEATURES.md "Error
-    // Recovery") is fixed by the chunked path.
-    //
-    // Task 1 (optimization) still holds: outcome.diagnostics ride on
-    // `JsAnalysis.diagnostics` so `validate_script_passage` consumes them
-    // WITHOUT re-parsing.
+    // Resilient Module-mode analysis (see ENGINEERING_HISTORY.md §3.1): parse
+    // whole region first; fall back to per-statement chunk salvage on fatal error.
     let (outcome, mut analysis) = analyze_module_resilient(&preprocessed);
     analysis.diagnostics = outcome.diagnostics;
     passage_ast.script_js_analysis = Some(analysis);
@@ -739,7 +730,10 @@ fn collect_macro_js_snippet(
         } else {
             None
         }
-    } else if (args.contains('$') || args.contains('_')) && !known_macro_names.contains(name) {
+    } else if (args.contains('$') || args.contains('_'))
+        && !known_macro_names.contains(name)
+        && crate::sugarcube::macros::find_macro(name).is_none()
+    {
         // Fallback: unknown macros whose args contain $var/_var may contain
         // JS expressions. But ONLY for macros not in the known set — custom
         // widgets like <<statblock "Strength" $stats.strength>> use

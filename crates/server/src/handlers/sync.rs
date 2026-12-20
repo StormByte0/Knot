@@ -64,19 +64,8 @@ pub(crate) async fn did_open(state: &ServerState, params: DidOpenTextDocumentPar
     inner.editor_open_docs.insert(uri.clone());
     inner.open_documents.insert(uri.clone(), text.clone());
 
-    // If workspace indexing is still in progress, do a lightweight insert
-    // only — the indexing pass will parse with the correct format, build
-    // the graph, and publish diagnostics once all files are loaded.
-    //
-    // CRITICAL: We must NOT parse here during indexing because
-    // resolve_format() returns Core (no StoryData discovered yet),
-    // producing minimal tokens (headers + links only) instead of the
-    // rich format-specific tokens (macros, variables, keywords, etc.).
-    // This causes a visible highlighting inconsistency: files open
-    // during indexing get Core tokens (sparse), then indexing overwrites
-    // them with format-specific tokens (rich), producing a visible
-    // flash/transition. By deferring ALL parsing to the indexing
-    // pipeline, we avoid the Core → SugarCube token mismatch entirely.
+    // Defer parsing while initial workspace indexing is still resolving StoryData
+    // (avoids flashing sparse TwineCore tokens; see ENGINEERING_HISTORY.md §1.4).
     if indexing_in_progress {
         tracing::debug!(
             "did_open: deferring parse — workspace indexing in progress (format not yet resolved)"
@@ -91,38 +80,19 @@ pub(crate) async fn did_open(state: &ServerState, params: DidOpenTextDocumentPar
     let (doc, parse_result) =
         helpers::parse_with_format_plugin(&mut inner.format_registry, &uri, &text, format, version);
 
-    // Store format diagnostics for this document
+    // Move diagnostics and semantic token groups directly into per-URI caches.
     inner.format_diagnostics.insert(
         uri.clone(),
-        helpers::diagnostic_groups_to_map(parse_result.diagnostic_groups.clone()),
+        helpers::diagnostic_groups_to_map(parse_result.diagnostic_groups),
     );
-
-    // Cache semantic tokens at parse time so semantic_tokens_full
-    // never needs to re-parse (critical for avoiding deadlock with
-    // FormatPluginMut in Phase 4).
     inner.semantic_tokens.insert(
         uri.clone(),
-        helpers::token_groups_to_map(parse_result.token_groups.clone()),
+        helpers::token_groups_to_map(parse_result.token_groups),
     );
 
-    // Insert the parsed document into the workspace — but ONLY if it's
-    // inside the workspace root.
-    //
-    // Files opened from outside the workspace (e.g. a reference `.twee`
-    // file from another project) are still parsed and cached for
-    // per-file LSP features (syntax highlighting, hover, completion
-    // within that file), but their passages do NOT enter the workspace
-    // graph. This prevents an unrelated file from polluting the project
-    // with phantom passages, which would cause spurious "duplicate
-    // passage name" diagnostics and stale broken-link reports (Bug #4).
-    //
-    // NOTE: StoryData metadata extraction does NOT belong here. Format
-    // identification is the sole responsibility of the indexing pipeline
-    // (index_workspace), which scans ALL workspace files for StoryData
-    // regardless of whether they are open. did_open simply parses with
-    // the already-resolved format and inserts the document. StoryData
-    // passages are kept as blocks for AST token highlighting only — any
-    // changes to StoryData content should prompt a server restart.
+    // Only documents inside workspace.root_uri enter the Workspace graph; external
+    // reference `.twee` files remain cached for per-file LSP features only
+    // (see ENGINEERING_HISTORY.md §1.4).
     let in_workspace = helpers::is_uri_in_workspace(&uri, &inner.workspace.root_uri);
     if in_workspace {
         inner.workspace.insert_document(doc);
@@ -137,19 +107,12 @@ pub(crate) async fn did_open(state: &ServerState, params: DidOpenTextDocumentPar
             "did_open: passages defined"
         );
 
-        // The format is resolved by the indexing pipeline — did_open never
-        // changes it. Rebuild the graph with the current (frozen) format.
-        //
-        // Wrap graph rebuild and analysis in catch_unwind to prevent panics
-        // in format plugin code (e.g., stale arena pointers in variable tree
-        // traversal) from crashing the server. This mirrors the catch_unwind
-        // already applied to parse_with_format_plugin.
         let format = inner.workspace.resolve_format();
         let graph_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             helpers::rebuild_graph(&inner.workspace, &inner.format_registry, format)
         }));
-        match &graph_result {
-            Ok(graph) => inner.workspace.graph = graph.clone(),
+        match graph_result {
+            Ok(graph) => inner.workspace.graph = graph,
             Err(payload) => {
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                     s.to_string()
@@ -247,41 +210,13 @@ pub(crate) async fn did_change(state: &ServerState, params: DidChangeTextDocumen
     // a `tower_lsp::Client` or async runtime.
     let phase1_result = did_change_phase1(&mut inner, uri.clone(), version, params.content_changes);
 
-    // ── Bug #2: StoryData modification detection ──────────────────────
-    //
-    // If the edited file contains a StoryData passage, re-parse its JSON
-    // body and compare to the cached workspace.metadata. If the format
-    // (or other critical fields) changed, we must trigger a full
-    // workspace re-index — otherwise the rest of the files are still
-    // parsed with the OLD format plugin, producing stale tokens,
-    // diagnostics, and graph edges.
-    //
-    // We do this BEFORE dropping the write lock so we can decide whether
-    // to reindex synchronously. The reindex itself needs the write lock
-    // and the client handle, so we hand off to the existing
-    // `knot_reindex_workspace` path by signalling via a flag.
-    //
-    // To avoid triggering a full reindex on every keystroke while the
-    // user is in the middle of typing the StoryData JSON, we ONLY
-    // trigger reindex when:
-    //   1. The file contains a parseable StoryData passage, AND
-    //   2. The parsed format differs from the cached metadata's format.
-    //
-    // If StoryData is temporarily malformed (e.g. user is mid-edit and
-    // the JSON doesn't parse yet), we silently skip — the next successful
-    // parse will pick up the change. This matches the indexing pipeline's
-    // behavior (quick_scan_story_data returns None on parse failure).
+    // Check whether StoryData's format, format-version, or start passage changed
+    // (valid JSON only; mid-edit syntax errors are ignored — see ENGINEERING_HISTORY.md §1.4).
     let needs_reindex_for_format = check_storydata_format_change(&mut inner, &uri);
 
-    // ── Phase 1 complete: all state mutations are done. ──────────────
-    // Release the write lock early so that read-lock handlers
-    // (codeAction, documentLink, inlayHint, etc.) are not blocked while
-    // we run the (read-only) diagnostic analysis below.  This is the key
-    // fix for the "Cannot call write after a stream was destroyed" race:
-    // the shorter the write-lock hold time, the less likely a restart
-    // will catch in-flight handlers still waiting for the lock.
-
-    drop(inner); // ← release write lock
+    // Drop write lock immediately after synchronous Phase 1 mutations so read-lock
+    // handlers and background workers are never blocked during client I/O.
+    drop(inner);
 
     // If StoryData's format changed, trigger a full re-index now.
     //
@@ -309,43 +244,12 @@ pub(crate) async fn did_change(state: &ServerState, params: DidChangeTextDocumen
         return;
     }
 
-    // ── Phase 2 + 3: single-flight analysis worker (Fix 2) ────────
-    //
-    // Full-workspace analysis + publish moved OFF the keystroke path into
-    // a long-lived worker fed by a latest-wins `watch` channel. Phase 1
-    // (above) still runs synchronously on every keystroke, so hover /
-    // completion freshness is untouched. The worker coalesces bursts
-    // (trailing edge, 500 ms max lag), stamps every publish with the
-    // document's authoritative version (so the client can discard a stale
-    // push), and skips documents closed while a cycle was pending. See
-    // `run_diagnostics_worker` below for the loop and its guarantees.
+    // Ping the single-flight diagnostics worker (trailing-edge coalesced,
+    // version-stamped, delta-deduplicated; see ENGINEERING_HISTORY.md §1.2).
     state.ping_diagnostics_worker(&uri);
 
-    // ── Semantic token refresh ──────────────────────────────────────────
-    //
-    // When the edit took the incremental path (WithinPassage), the token
-    // structure is unchanged — only positions shifted. VS Code's built-in
-    // delta logic handles this correctly, so a debounced refresh is fine
-    // (coalesces bursts of keystrokes into one refresh request).
-    //
-    // When the edit fell back to FULL re-parse (BoundaryCrossing,
-    // IncrementalFallback, WholeDocument), the token structure changed:
-    // new passages may have been created, passages may have been renamed
-    // or deleted, and passage-relative offsets shifted. VS Code's delta
-    // logic CANNOT handle these structural changes — it would show stale
-    // tokens (mapped to wrong positions) until the refresh arrives.
-    //
-    // This is the root cause of the "token coloring fumbling" during
-    // char-by-char typing of a new passage header (e.g. `::NewPassage`):
-    // each keystroke after the second `:` triggers a full re-parse, but
-    // the debounced 150ms refresh delays the new token structure from
-    // reaching the client. Between keystrokes, VS Code shows tokens
-    // from the PREVIOUS full re-parse, mapped via its delta logic to
-    // positions that no longer match the new document structure.
-    //
-    // Fix: send the refresh IMMEDIATELY (no debounce) when the dispatch
-    // was a full re-parse. Keep the debounce for incremental edits
-    // (WithinPassage) to avoid spamming the client during normal typing.
+    // Incremental intra-passage edits debounce semantic token refresh; full/boundary
+    // re-parses refresh immediately because passage structure shifted (§1.1).
     match phase1_result.dispatch {
         DidChangeDispatch::Incremental { .. } | DidChangeDispatch::IncrementalPanic { .. } => {
             // Incremental — token structure unchanged, debounced refresh is fine.
@@ -530,15 +434,8 @@ pub fn did_change_phase1(
     // Update doc_versions with the authoritative LSP version
     inner.doc_versions.insert(uri.clone(), version);
 
-    // ── Classify the edit's impact (M2) — BEFORE applying (Fix 3, R1) ──
-    //
-    // `classify_edit` is a pure function of pre-edit state (the document's
-    // passages, the cached text, and the raw change events), so it can
-    // borrow `inner` directly instead of forcing the caller to snapshot
-    // `text_before` / `changes_for_classify` first. `apply_document_changes`
-    // mutates only the workspace doc's rope snapshot (never `passages`),
-    // so classifying before or after it sees identical inputs — but
-    // classifying first lets the borrows die before the mutation begins.
+    // Classify edit impact against pre-edit borrows before rope mutation
+    // (zero-copy Phase 1 invariants; see ENGINEERING_HISTORY.md §1.3).
     let impact = {
         let doc_ref = inner.workspace.get_document(&uri);
         match doc_ref {
@@ -554,26 +451,12 @@ pub fn did_change_phase1(
         }
     };
 
-    // ── Pre-edit snapshot (Fix 3, R3) ──
-    //
-    // The single load-bearing `Document` clone. It is needed ONLY on the
-    // WithinPassage path, where `did_change_incremental` splices the
-    // re-parsed passage into it (it is passed in by value and consumed —
-    // no second clone). The full-reparse paths never look at pre-edit
-    // passages, so they skip the clone entirely.
-    //
-    // Cloned BEFORE `apply_document_changes`: apply mutates the workspace
-    // doc's rope snapshot in place, and the splice must start from the
-    // PRE-edit rope.
+    // Clone pre-edit Document only on WithinPassage (consumed by value during splice).
     let doc_before = match &impact {
         helpers::EditImpact::WithinPassage { .. } => inner.workspace.get_document(&uri).cloned(),
         _ => None,
     };
 
-    // The edited passage's pre-edit offset — extracted before the dispatch
-    // below moves `doc_before` into `did_change_incremental` (R3). The
-    // offset-fix-up block at the end of phase 1 uses it to shift every
-    // passage that follows the edited one.
     let edited_offset = match (&impact, doc_before.as_ref()) {
         (helpers::EditImpact::WithinPassage { passage_name, .. }, Some(doc)) => doc
             .passages
@@ -583,22 +466,10 @@ pub fn did_change_phase1(
         _ => None,
     };
 
-    // Apply incremental changes to the rope-based snapshot and get the
-    // resulting full text for re-parsing. The net byte/line deltas are
-    // computed from the very byte ranges that get applied, which is
-    // arithmetically identical to `text.len() - text_before.len()` (and
-    // the newline-count equivalent) without keeping a pre-edit copy of
-    // the text around (Fix 3, R1).
+    // Apply edits to the rope snapshot and compute net byte/line deltas from the
+    // applied ranges; `text` is moved into `open_documents` at the end of Phase 1.
     let (text, byte_delta, line_delta) =
         apply_document_changes(inner, &uri, version, content_changes);
-
-    // Fix 3, R2: the text-cache insert moved to the END of phase 1 (see
-    // below). Phase 1 holds the write lock for its entire duration, so no
-    // reader can observe the cache mid-phase — every phase-1 consumer
-    // (dispatch, fix-up, cache merges, graph surgery) reads workspace/
-    // registry state, not `open_documents`. The text stays a borrowed
-    // `&text` for both parse paths and is MOVED into the cache at the end,
-    // killing the per-keystroke full-text clone.
 
     let format = inner.workspace.resolve_format();
 
@@ -944,19 +815,8 @@ pub fn did_change_phase2(
 }
 
 // ===========================================================================
-// Single-flight diagnostics worker (Fix 2, Option C)
+// Single-flight diagnostics worker (see ENGINEERING_HISTORY.md §1.2)
 // ===========================================================================
-//
-// Every pre-Fix-2 `did_change` ran Phase 2 (full-workspace analysis, ~19 ms
-// on the 500-passage bench fixture — 79% of the per-keystroke pipeline) and
-// Phase 3 (publish) synchronously, per keystroke, 100% redundantly during a
-// typing burst. The failed gen-1 DebounceTimer (deliberately unwired in
-// a680738 after the "token coloring fumbling" bug) established the design
-// constraint this implementation follows: NEVER delay or drop the
-// synchronous path (Phase 1); coalesce only the client-facing work — the
-// same principle as the pull-mode semantic-token refresh
-// (`schedule_semantic_token_refresh`) that survived where the push-mode
-// timer failed.
 
 /// Pre-built, versioned diagnostics ready for publishing (Fix 2).
 pub type VersionedDiagnostics = Vec<(url::Url, Option<i32>, Vec<lsp_types::Diagnostic>)>;
@@ -1048,8 +908,10 @@ pub(crate) async fn run_diagnostics_worker<S, F>(
     // per URI. Kept locally to the worker — no state surface, no lock;
     // closed documents simply leave a stale entry that a reopen's fresh
     // version will supersede.
-    let mut last_published: std::collections::HashMap<url::Url, (Option<i32>, Vec<lsp_types::Diagnostic>)> =
-        std::collections::HashMap::new();
+    let mut last_published: std::collections::HashMap<
+        url::Url,
+        (Option<i32>, Vec<lsp_types::Diagnostic>),
+    > = std::collections::HashMap::new();
 
     loop {
         // Wake on the first ping after an idle period. The sender lives as
@@ -1130,7 +992,7 @@ pub(crate) async fn run_diagnostics_worker<S, F>(
                     .get(&uri)
                     .is_none_or(|(lv, ld)| lv != &version || ld != &diags);
                 if changed {
-                    last_published.insert(uri.clone(), (version.clone(), diags.clone()));
+                    last_published.insert(uri.clone(), (version, diags.clone()));
                     to_publish.push((uri, version, diags));
                 }
             }
@@ -3239,16 +3101,16 @@ mod tests {
     /// that URI; a changed version or changed content re-publishes it.
     #[tokio::test]
     async fn worker_dedups_unchanged_publishes() {
-        let (shared, doc_uri, tx) =
-            shared_state(":: Alpha\nalpha body\n\n:: Beta\nbeta body\n");
+        let (shared, doc_uri, tx) = shared_state(":: Alpha\nalpha body\n\n:: Beta\nbeta body\n");
 
         // A closure counter so we can vary the payload across cycles. The
         // published URI must be the fixture's real document — the worker
         // drops entries for URIs not in `open_documents`.
         let pub_uri = doc_uri.clone();
         let cycle = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cycle_clone = std::sync::Arc::clone(&cycle);
         let analyze = move |_inner: &crate::state::ServerStateInner, _uri: &url::Url| {
-            let v = cycle.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i32;
+            let v = cycle_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as i32;
             vec![(pub_uri.clone(), Some(v), Vec::new())]
         };
 

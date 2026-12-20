@@ -471,6 +471,67 @@ pub(crate) fn validate_tag(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Extract whitespace-separated tags from a passage header line, in source
+/// order and deduplicated. Trailing JSON metadata blocks are stripped first so
+/// bracketed strings inside JSON never leak into the tag list.
+pub(crate) fn extract_tags_from_header(line: &str) -> Vec<String> {
+    if !line.trim_start().starts_with("::") {
+        return Vec::new();
+    }
+    let (stripped, _) = peel_trailing_json_blocks(line);
+    let trimmed = stripped.trim_end();
+    let Some(first_bracket) = trimmed.find('[') else {
+        return Vec::new();
+    };
+    let tag_section = &trimmed[first_bracket..];
+    let mut tags: Vec<String> = Vec::new();
+    let mut rest = tag_section;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        for tok in after_open[..close].split_whitespace() {
+            if !tags.iter().any(|t| t == tok) {
+                tags.push(tok.to_string());
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    tags
+}
+
+/// Rewrite only the passage name in a `:: Name [tags] {json}` header line,
+/// preserving existing tag blocks and trailing JSON metadata verbatim.
+pub(crate) fn rewrite_header_name(line: &str, new_name: &str) -> Result<String, String> {
+    if !line.trim_start().starts_with("::") {
+        return Err(format!("not a passage header line: {}", line));
+    }
+    validate_passage_name(new_name)?;
+
+    let (stripped, existing_json) = peel_trailing_json_blocks(line);
+    let trimmed_stripped = stripped.trim_end();
+    let tag_section = match trimmed_stripped.find('[') {
+        Some(pos) => trimmed_stripped[pos..].trim(),
+        None => "",
+    };
+
+    let mut result = format!(":: {}", new_name);
+    if !tag_section.is_empty() {
+        result.push(' ');
+        result.push_str(tag_section);
+    }
+    if let Some(json_val) = existing_json
+        && json_val.as_object().is_some_and(|o| !o.is_empty())
+    {
+        let encoded = serde_json::to_string(&json_val)
+            .map_err(|e| format!("JSON re-encode failed: {}", e))?;
+        result.push(' ');
+        result.push_str(&encoded);
+    }
+    Ok(result)
+}
+
 /// Peel trailing JSON metadata blocks off a header line, right to left.
 ///
 /// Returns the line with its trailing `{...}` blocks (and trailing
@@ -608,6 +669,57 @@ fn extract_positions_from_storydata_value(
                 // Fill-only: header metadata (written by the editor's
                 // drag flow) wins over the legacy StoryData fallback.
                 positions.entry(name.to_string()).or_insert((x, y));
+            }
+        }
+    }
+}
+
+/// Extract Twine 2 `"tag-colors"` map from a StoryData passage JSON body.
+pub(crate) fn extract_tag_colors_from_storydata(
+    text: &str,
+    tag_colors: &mut std::collections::HashMap<String, String>,
+) {
+    let mut in_story_data = false;
+    let mut brace_depth: i32 = 0;
+    let mut json_buf = String::new();
+
+    for line in text.lines() {
+        if line.starts_with("::") {
+            let name = parse_passage_name_from_header(&line[2..]);
+            if name == "StoryData" {
+                in_story_data = true;
+                continue;
+            } else if in_story_data {
+                break;
+            }
+        } else if in_story_data {
+            json_buf.push_str(line);
+            json_buf.push('\n');
+            for ch in line.trim().chars() {
+                match ch {
+                    '{' => brace_depth += 1,
+                    '}' => {
+                        brace_depth -= 1;
+                        if brace_depth == 0 {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_buf)
+                                && let Some(map) =
+                                    value.get("tag-colors").and_then(|v| v.as_object())
+                            {
+                                for (k, v) in map {
+                                    if let Some(color) = v.as_str()
+                                        && !color.trim().is_empty()
+                                    {
+                                        tag_colors
+                                            .entry(k.clone())
+                                            .or_insert_with(|| color.to_string());
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -956,5 +1068,29 @@ mod storydata_position_tests {
         let mut positions = HashMap::new();
         extract_positions_from_storydata(&text, &mut positions);
         assert!(positions.is_empty());
+    }
+
+    #[test]
+    fn extracts_tag_colors_from_storydata() {
+        let text = storydata_text(
+            r##"{"start":"Start","tag-colors":{"combat":"#c62828","npc":"#2e7d32"}}"##,
+        );
+        let mut colors = HashMap::new();
+        super::extract_tag_colors_from_storydata(&text, &mut colors);
+        assert_eq!(colors.get("combat").map(String::as_str), Some("#c62828"));
+        assert_eq!(colors.get("npc").map(String::as_str), Some("#2e7d32"));
+    }
+
+    #[test]
+    fn extracts_tags_and_rewrites_header_name_preserving_metadata() {
+        let line = r##":: Old Name [alpha beta] [beta gamma] {"position":"10,20","color":"#fff"}"##;
+        assert_eq!(
+            super::extract_tags_from_header(line),
+            vec!["alpha", "beta", "gamma"]
+        );
+        let renamed = super::rewrite_header_name(line, "New Name").expect("valid rename");
+        assert!(renamed.starts_with(":: New Name [alpha beta] [beta gamma] {"));
+        assert!(renamed.contains("\"position\":\"10,20\""));
+        assert!(renamed.contains("\"color\":\"#fff\""));
     }
 }
